@@ -1,6 +1,6 @@
 # Swift application API
 
-Version 2.1.0, macOS Swift package.
+Version 2.1.3, macOS Swift package.
 
 Requires Swift 6.1 / Xcode 16.3 or later; deployment target is macOS 13 or later.
 
@@ -172,6 +172,10 @@ events, watcher overflow and initial reconciliation cannot automatically read
 the specified roots. The existing update stream remains open and other roots
 continue watching. If all roots are paused, no filesystem roots are monitored;
 the stream can still be resumed. Existing cached content is retained.
+`refreshDirtyRoots` returns active registrations only, including the corresponding
+catalog, update entries and issues. Use an explicit cache read to inspect a
+suspended registration. A partial refresh leaves any other outstanding view
+pending until that view is refreshed.
 
 Resume arms the running native watcher before rereading the entire requested
 file trees and metadata. It bypasses unchanged-record reuse, including records
@@ -232,3 +236,45 @@ binary's version, architecture and enabled native-watch/HTTP features.
 Build an isolated Apple Silicon SDK with `script/build_arm64_test_package.py`.
 See [2.0 release validation](Release2.0Validation.md) and
 [macOS integration](MacOSIntegration-2.0.md) for the current package and results.
+
+## Backup identity and cache consistency
+
+- Use `ScriptMetaBackupGeneration.isInitial` to identify the original.
+  Sequence numbers may have gaps. Missing or reconstructed history cannot
+  promote another generation to the original. Use `restoreScriptMetaBackup`
+  to retain the pre-restore copy. Only call `restoreInitialScriptMetaBackup`
+  after confirming that the user wants to restore the original and clear
+  the history. Kit checks the ID again inside the transaction.
+- New backup records contain SHA-256. The restore path checks the recorded
+  length and any stored digest before changing the script. Older records
+  without a digest can only be checked by length. Recovered records with
+  no trustworthy index can be inspected but cannot replace a script.
+- Concurrent engines in one process serialize edits by canonical file path.
+  Use an edit session for conflict detection. External editors need not
+  honor advisory locks.
+- `ScriptMetaScanResult.operation` describes the scan.
+  `updateCheckResult.operation` describes update work. Cached counts reflect
+  the returned item IDs. Conflicting distribution identities at the same path
+  prevent reusing an ambiguous cached result.
+- Workspace skips persistent I/O while the memory cache is disabled. Invalid
+  payloads are distinguished from temporary access and configuration errors.
+
+## Progress for files reachable through multiple paths
+
+Within a single update check, paths share a lookup when their absolute resolved
+path, Script-ID, version and Meta-URL match. This uses the scanner's existing
+identity. It does not resolve aliases again or change registrations, file items,
+watch roots, cache keys or per-path failure details.
+
+The default emits progress for each path. A client displaying a single line per
+lookup can opt in when creating a workspace.
+
+```swift
+var configuration = ScriptMetaKitWorkspaceConfiguration()
+configuration.groupUpdateProgress = true
+let workspace = ScriptMetaKitWorkspace(configuration: configuration)
+```
+
+Grouped progress uses the first input path in each group. Its completed and total
+counts refer to groups. Result dictionaries and operation summaries still describe
+the original path entries. A failed item already contributes to the completed count.

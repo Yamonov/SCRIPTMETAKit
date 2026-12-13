@@ -304,7 +304,7 @@ pub(crate) fn scan_file_list_root_with_dirty_directories_controlled(
     dirty_directories: &[PathBuf],
     cancellation: Option<&OperationCancellation>,
 ) -> DirectoryScanOutput {
-    let Some(previous_snapshot) = previous_snapshot else {
+    let Some(previous) = previous_snapshot.filter(|snapshot| snapshot.children.is_some()) else {
         return scan_file_list_root_controlled(
             root_id,
             root_path,
@@ -313,297 +313,218 @@ pub(crate) fn scan_file_list_root_with_dirty_directories_controlled(
             cancellation,
         );
     };
-    let Some(previous_children) = previous_snapshot.children.as_ref() else {
-        return scan_file_list_root_controlled(
+    let Some(plan) =
+        DirtyDirectoryPlan::prepare(previous, root_path, dirty_directories, options, extensions)
+    else {
+        return scan_file_list_root_transactional_controlled(
             root_id,
             root_path,
             options,
             extensions,
+            Some(previous),
             cancellation,
+            true,
         );
     };
-
-    let root_resolution = resolve_scannable_path(
-        root_path.to_path_buf(),
-        root_path.to_path_buf(),
-        options,
-        Some(extensions),
-    );
-    let normalized_root_path = normalize_path(&root_resolution.resolved_path);
-    let dirty_directories = normalize_dirty_directories(dirty_directories, &normalized_root_path);
-    if requires_alias_reconciliation(previous_children, root_path, &normalized_root_path)
-        || dirty_directories.is_empty()
-        || dirty_directories
-            .iter()
-            .any(|directory| directory == &normalized_root_path)
-    {
-        return scan_file_list_root_transactional_controlled(
-            root_id,
-            root_path,
-            options,
-            extensions,
-            Some(previous_snapshot),
-            cancellation,
-            true,
-        );
-    }
-
-    let mut children = previous_children.clone();
-    let mut directory_states = previous_snapshot.directory_states.clone();
-    let mut truncated = previous_snapshot.truncated;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut root_error = None;
-    let mut scanned_nodes = 0;
-
-    if dirty_directories
-        .iter()
-        .any(|directory| !directory_exists_in_entries(&children, directory))
-    {
-        return scan_file_list_root_transactional_controlled(
-            root_id,
-            root_path,
-            options,
-            extensions,
-            Some(previous_snapshot),
-            cancellation,
-            true,
-        );
-    }
-    let contexts = directory_scan_contexts(&children, &dirty_directories, &normalized_root_path);
-    for context in &contexts {
-        let dirty_directory = &context.resolved_path;
-        match fs::metadata(dirty_directory) {
-            Ok(metadata) if metadata.is_dir() => {
-                let output = scan_file_list_directory(
-                    context,
-                    options,
-                    extensions,
-                    cancellation,
-                    scanned_nodes,
-                );
-                scanned_nodes = output.scanned_nodes;
-                if output.completed {
-                    replace_directory_children(
-                        &mut children,
-                        &context.display_path,
-                        output.children,
-                        output.directory_error,
-                    );
-                    remove_directory_states_under(&mut directory_states, dirty_directory);
-                    directory_states.extend(output.directory_states);
-                }
-                truncated |= output.truncated;
-                timed_out |= output.timed_out;
-                cancelled |= output.cancelled;
-                if root_error.is_none() {
-                    root_error = output.root_error;
-                }
-            }
-            Ok(_) => {
-                remove_directory_entry(&mut children, &context.display_path);
-                remove_directory_states_under(&mut directory_states, dirty_directory);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                remove_directory_entry(&mut children, &context.display_path);
-                remove_directory_states_under(&mut directory_states, dirty_directory);
-            }
-            Err(error) => {
-                let (_, error) = root_io_error(&error, "dirty_directory_metadata_failed");
-                root_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if !options.include_empty_directories {
-        prune_empty_directories(&mut children);
-    }
-    sort_entries(&mut children);
-
-    let mut root = previous_snapshot.root.clone();
-    root.item_count = count_entries(&children);
-    root.last_loaded_at = Some(now_timestamp_millis());
-    root.is_dirty = false;
-    if let Some(error) = root_error {
-        root.status = RootStatus::Unreadable;
-        root.error = Some(error);
-    } else if cancelled {
-        root.status = RootStatus::Cancelled;
-        root.error = Some(cancelled_root_error());
-    } else {
-        root.status = if timed_out {
-            RootStatus::TimedOut
-        } else if truncated {
-            root.error = Some(scan_limit_root_error());
-            RootStatus::Overflowed
-        } else {
-            RootStatus::Ready
-        };
-        if root.status == RootStatus::Ready {
-            root.error = None;
-        }
-    }
-    if root.status != RootStatus::Ready {
-        children = previous_children.clone();
-        directory_states = previous_snapshot.directory_states.clone();
-        truncated = previous_snapshot.truncated;
-        root.item_count = count_entries(&children);
-        root.is_dirty = true;
-    }
-
-    DirectoryScanOutput {
-        root,
-        children,
-        directory_states,
-        truncated,
-        change_summary: None,
-    }
+    plan.refresh(previous.clone(), options, extensions, cancellation, false)
 }
 
 pub(crate) fn try_scan_file_list_root_with_owned_dirty_directories_controlled(
     root_path: &Path,
     options: &ScannerOptions,
     extensions: &ExtensionPolicy,
-    mut previous_snapshot: FileListSnapshot,
+    previous_snapshot: FileListSnapshot,
     dirty_directories: &[PathBuf],
     cancellation: Option<&OperationCancellation>,
 ) -> Result<DirectoryScanOutput, Box<FileListSnapshot>> {
-    let Some(previous_children) = previous_snapshot.children.as_ref() else {
-        return Err(Box::new(previous_snapshot));
-    };
-
-    let root_resolution = resolve_scannable_path(
-        root_path.to_path_buf(),
-        root_path.to_path_buf(),
+    let Some(plan) = DirtyDirectoryPlan::prepare(
+        &previous_snapshot,
+        root_path,
+        dirty_directories,
         options,
-        Some(extensions),
-    );
-    let normalized_root_path = normalize_path(&root_resolution.resolved_path);
-    let dirty_directories = normalize_dirty_directories(dirty_directories, &normalized_root_path);
-    if requires_alias_reconciliation(previous_children, root_path, &normalized_root_path)
-        || dirty_directories.is_empty()
-        || dirty_directories
-            .iter()
-            .any(|directory| directory == &normalized_root_path)
-    {
+        extensions,
+    ) else {
         return Err(Box::new(previous_snapshot));
-    }
-    if dirty_directories
-        .iter()
-        .any(|directory| !directory_exists_in_entries(previous_children, directory))
-    {
-        return Err(Box::new(previous_snapshot));
-    }
-
-    let previous_dirty_entries =
-        clone_dirty_directory_entries(previous_children, &dirty_directories);
-    let fallback_children = previous_children.clone();
-    let fallback_directory_states = previous_snapshot.directory_states.clone();
-    let fallback_truncated = previous_snapshot.truncated;
-    let mut children = previous_snapshot.children.take().unwrap_or_default();
-    let mut directory_states = previous_snapshot.directory_states;
-    let mut truncated = previous_snapshot.truncated;
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut root_error = None;
-    let mut scanned_nodes = 0;
-
-    let contexts = directory_scan_contexts(&children, &dirty_directories, &normalized_root_path);
-    for context in &contexts {
-        let dirty_directory = &context.resolved_path;
-        match fs::metadata(dirty_directory) {
-            Ok(metadata) if metadata.is_dir() => {
-                let output = scan_file_list_directory(
-                    context,
-                    options,
-                    extensions,
-                    cancellation,
-                    scanned_nodes,
-                );
-                scanned_nodes = output.scanned_nodes;
-                if output.completed {
-                    replace_directory_children(
-                        &mut children,
-                        &context.display_path,
-                        output.children,
-                        output.directory_error,
-                    );
-                    remove_directory_states_under(&mut directory_states, dirty_directory);
-                    directory_states.extend(output.directory_states);
-                }
-                truncated |= output.truncated;
-                timed_out |= output.timed_out;
-                cancelled |= output.cancelled;
-                if root_error.is_none() {
-                    root_error = output.root_error;
-                }
-            }
-            Ok(_) => {
-                remove_directory_entry(&mut children, &context.display_path);
-                remove_directory_states_under(&mut directory_states, dirty_directory);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                remove_directory_entry(&mut children, &context.display_path);
-                remove_directory_states_under(&mut directory_states, dirty_directory);
-            }
-            Err(error) => {
-                let (_, error) = root_io_error(&error, "dirty_directory_metadata_failed");
-                root_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if !options.include_empty_directories {
-        prune_empty_directories(&mut children);
-    }
-    sort_entries(&mut children);
-
-    let mut root = previous_snapshot.root;
-    root.last_loaded_at = Some(now_timestamp_millis());
-    if let Some(error) = root_error {
-        root.status = RootStatus::Unreadable;
-        root.error = Some(error);
-    } else if cancelled {
-        root.status = RootStatus::Cancelled;
-        root.error = Some(cancelled_root_error());
-    } else {
-        root.status = if timed_out {
-            RootStatus::TimedOut
-        } else if truncated {
-            root.error = Some(scan_limit_root_error());
-            RootStatus::Overflowed
-        } else {
-            RootStatus::Ready
-        };
-        if root.status == RootStatus::Ready {
-            root.error = None;
-        }
-    }
-
-    let change_summary = if root.status == RootStatus::Ready {
-        root.is_dirty = false;
-        let current_dirty_entries = clone_dirty_directory_entries(&children, &dirty_directories);
-        diff_file_entry_sets(
-            &root.root_id,
-            &previous_dirty_entries,
-            &current_dirty_entries,
-        )
-    } else {
-        root.is_dirty = true;
-        children = fallback_children;
-        directory_states = fallback_directory_states;
-        truncated = fallback_truncated;
-        ScanChangeSummary::default()
     };
-    root.item_count = count_entries(&children);
+    Ok(plan.refresh(previous_snapshot, options, extensions, cancellation, true))
+}
 
-    Ok(DirectoryScanOutput {
-        root,
-        children,
-        directory_states,
-        truncated,
-        change_summary: Some(change_summary),
-    })
+struct DirtyDirectoryPlan {
+    directories: Vec<PathBuf>,
+    contexts: Vec<DirectoryScanContext>,
+}
+
+enum DirectoryChange {
+    Remove,
+    Replace(PartialDirectoryScanOutput),
+}
+
+impl DirtyDirectoryPlan {
+    fn prepare(
+        previous: &FileListSnapshot,
+        root_path: &Path,
+        dirty: &[PathBuf],
+        options: &ScannerOptions,
+        extensions: &ExtensionPolicy,
+    ) -> Option<Self> {
+        let children = previous.children.as_deref()?;
+        let resolution = resolve_scannable_path(
+            root_path.to_path_buf(),
+            root_path.to_path_buf(),
+            options,
+            Some(extensions),
+        );
+        let root = normalize_path(&resolution.resolved_path);
+        let directories = normalize_dirty_directories(dirty, &root);
+        if directories.is_empty()
+            || directories.contains(&root)
+            || requires_full_scan(children, root_path, &root, &directories)
+        {
+            return None;
+        }
+        let contexts = directory_scan_contexts(children, &directories, &root);
+        Some(Self {
+            directories,
+            contexts,
+        })
+    }
+
+    // Stage only the changed subtrees. A failed scan leaves the original
+    // entries and directory states intact, even with a uniquely owned tree.
+    fn scan(
+        &self,
+        options: &ScannerOptions,
+        extensions: &ExtensionPolicy,
+        cancellation: Option<&OperationCancellation>,
+    ) -> Result<Vec<DirectoryChange>, (RootStatus, Option<RootError>)> {
+        let mut changes = Vec::with_capacity(self.contexts.len());
+        let mut scanned_nodes = 0;
+        for context in &self.contexts {
+            if cancellation.is_some_and(OperationCancellation::is_cancelled) {
+                return Err((RootStatus::Cancelled, Some(cancelled_root_error())));
+            }
+            match fs::metadata(&context.resolved_path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    let output = scan_file_list_directory(
+                        context,
+                        options,
+                        extensions,
+                        cancellation,
+                        scanned_nodes,
+                    );
+                    if let Some(error) = output.root_error {
+                        return Err((RootStatus::Unreadable, Some(error)));
+                    }
+                    if output.cancelled {
+                        return Err((RootStatus::Cancelled, Some(cancelled_root_error())));
+                    }
+                    if output.timed_out {
+                        return Err((RootStatus::TimedOut, None));
+                    }
+                    if output.truncated {
+                        return Err((RootStatus::Overflowed, Some(scan_limit_root_error())));
+                    }
+                    scanned_nodes = output.scanned_nodes;
+                    changes.push(DirectoryChange::Replace(output));
+                }
+                Ok(_) => changes.push(DirectoryChange::Remove),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    changes.push(DirectoryChange::Remove);
+                }
+                Err(error) => {
+                    let (_, error) = root_io_error(&error, "dirty_directory_metadata_failed");
+                    return Err((RootStatus::Unreadable, Some(error)));
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    fn refresh(
+        self,
+        previous: FileListSnapshot,
+        options: &ScannerOptions,
+        extensions: &ExtensionPolicy,
+        cancellation: Option<&OperationCancellation>,
+        summarize: bool,
+    ) -> DirectoryScanOutput {
+        let FileListSnapshot {
+            mut root,
+            children,
+            mut directory_states,
+            truncated,
+            ..
+        } = previous;
+        let mut children = children.unwrap_or_default();
+        let result = if truncated {
+            Err((RootStatus::Overflowed, Some(scan_limit_root_error())))
+        } else {
+            self.scan(options, extensions, cancellation)
+        };
+        root.last_loaded_at = Some(now_timestamp_millis());
+        let change_summary = match result {
+            Ok(changes) => {
+                let before = summarize.then(|| {
+                    dirty_directory_entries(&children, &self.directories)
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+                for (context, change) in self.contexts.into_iter().zip(changes) {
+                    match change {
+                        DirectoryChange::Remove => {
+                            remove_directory_entry(&mut children, &context.display_path);
+                            remove_directory_states_under(
+                                &mut directory_states,
+                                &context.resolved_path,
+                            );
+                        }
+                        DirectoryChange::Replace(output) => {
+                            if !output.completed {
+                                continue;
+                            }
+                            replace_directory_children(
+                                &mut children,
+                                &context.display_path,
+                                output.children,
+                                output.directory_error,
+                            );
+                            remove_directory_states_under(
+                                &mut directory_states,
+                                &context.resolved_path,
+                            );
+                            directory_states.extend(output.directory_states);
+                        }
+                    }
+                }
+                if !options.include_empty_directories {
+                    prune_empty_directories(&mut children);
+                }
+                sort_entries(&mut children);
+                root.status = RootStatus::Ready;
+                root.error = None;
+                root.is_dirty = false;
+                before.map(|before| {
+                    let after = dirty_directory_entries(&children, &self.directories);
+                    diff_file_entry_sets(&root.root_id, &before, &after)
+                })
+            }
+            Err((status, error)) => {
+                root.status = status;
+                root.error = error;
+                root.is_dirty = true;
+                summarize.then(ScanChangeSummary::default)
+            }
+        };
+        root.item_count = count_entries(&children);
+        DirectoryScanOutput {
+            root,
+            children,
+            directory_states,
+            truncated,
+            change_summary,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1152,15 +1073,17 @@ fn prune_redundant_dirty_directories(directories: Vec<PathBuf>) -> Vec<PathBuf> 
     pruned
 }
 
-fn requires_alias_reconciliation(
+fn requires_full_scan(
     entries: &[FileSystemEntry],
     display_root: &Path,
     resolved_root: &Path,
+    dirty_directories: &[PathBuf],
 ) -> bool {
     fn visit(
         entries: &[FileSystemEntry],
         display_parent: &Path,
         ancestors: &mut BTreeSet<PathBuf>,
+        missing: &mut BTreeSet<&Path>,
     ) -> bool {
         for entry in entries {
             if entry.display_path.parent() != Some(display_parent) {
@@ -1169,6 +1092,7 @@ fn requires_alias_reconciliation(
             if !entry.is_directory {
                 continue;
             }
+            missing.remove(entry.resolved_path.as_path());
             let is_ancestor = ancestors.contains(&entry.resolved_path);
             if entry.resolution_status == PathResolutionStatus::Cycle {
                 if !is_ancestor || !entry.children.is_empty() {
@@ -1180,7 +1104,7 @@ fn requires_alias_reconciliation(
                 return true;
             }
             ancestors.insert(entry.resolved_path.clone());
-            let invalid = visit(&entry.children, &entry.display_path, ancestors);
+            let invalid = visit(&entry.children, &entry.display_path, ancestors, missing);
             ancestors.remove(&entry.resolved_path);
             if invalid {
                 return true;
@@ -1188,13 +1112,15 @@ fn requires_alias_reconciliation(
         }
         false
     }
+    let mut missing: BTreeSet<_> = dirty_directories.iter().map(PathBuf::as_path).collect();
     // Older cached trees may contain false Cycle markers or physical child
     // paths under a logical alias. Reconcile those once with the full scanner.
     visit(
         entries,
         display_root,
         &mut BTreeSet::from([resolved_root.to_path_buf()]),
-    )
+        &mut missing,
+    ) || !missing.is_empty()
 }
 
 fn directory_scan_contexts(
@@ -1249,33 +1175,29 @@ fn directory_scan_contexts(
     contexts
 }
 
-fn directory_exists_in_entries(entries: &[FileSystemEntry], directory: &Path) -> bool {
-    entries.iter().any(|entry| {
-        entry.is_directory
-            && (entry.resolved_path == directory
-                || directory_exists_in_entries(&entry.children, directory))
-    })
-}
-
-fn clone_dirty_directory_entries(
-    entries: &[FileSystemEntry],
+fn dirty_directory_entries<'a>(
+    entries: &'a [FileSystemEntry],
     dirty_directories: &[PathBuf],
-) -> Vec<FileSystemEntry> {
-    let mut selected = Vec::new();
-    for entry in entries {
-        if entry.is_directory
-            && dirty_directories
-                .iter()
-                .any(|directory| path_is_same_or_child(&entry.resolved_path, directory))
-        {
-            selected.push(entry.clone());
-        } else {
-            selected.extend(clone_dirty_directory_entries(
-                &entry.children,
-                dirty_directories,
-            ));
+) -> Vec<&'a FileSystemEntry> {
+    fn collect<'a>(
+        entries: &'a [FileSystemEntry],
+        dirty: &[PathBuf],
+        selected: &mut Vec<&'a FileSystemEntry>,
+    ) {
+        for entry in entries {
+            if entry.is_directory
+                && dirty
+                    .iter()
+                    .any(|path| path_is_same_or_child(&entry.resolved_path, path))
+            {
+                selected.push(entry);
+            } else {
+                collect(&entry.children, dirty, selected);
+            }
         }
     }
+    let mut selected = Vec::new();
+    collect(entries, dirty_directories, &mut selected);
     selected
 }
 
@@ -1369,12 +1291,14 @@ fn count_entries(entries: &[FileSystemEntry]) -> usize {
 fn diff_file_entry_sets(
     root_id: &RootId,
     previous_entries: &[FileSystemEntry],
-    current_entries: &[FileSystemEntry],
+    current_entries: &[&FileSystemEntry],
 ) -> ScanChangeSummary {
     let mut previous_map = BTreeMap::new();
     let mut current_map = BTreeMap::new();
     collect_file_entries(previous_entries, &mut previous_map);
-    collect_file_entries(current_entries, &mut current_map);
+    for entry in current_entries {
+        collect_file_entries(std::slice::from_ref(*entry), &mut current_map);
+    }
 
     let mut summary = ScanChangeSummary::default();
     for (path, current_entry) in &current_map {
@@ -1751,6 +1675,79 @@ mod tests {
     fn package_detection_is_case_insensitive() {
         assert!(is_package_path(Path::new("Example.APP")));
         assert!(is_package_path(Path::new("Example.Framework")));
+    }
+
+    #[test]
+    fn dirty_scan_is_atomic_for_owned_and_borrowed_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let id = RootId::from("root");
+        let extensions = ExtensionPolicy::script_default();
+        let options = ScannerOptions::default();
+        let dirty = [path.join("a"), path.join("b")];
+        for folder in &dirty {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("first.jsx"), "old").unwrap();
+        }
+        let full = scan_file_list_root(&id, &path, &options, &extensions);
+        let snapshot = FileListSnapshot {
+            root: full.root,
+            children: Some(full.children),
+            directory_states: full.directory_states,
+            truncated: full.truncated,
+            content_revision: Default::default(),
+        };
+        fs::remove_file(dirty[0].join("first.jsx")).unwrap();
+        fs::remove_dir(&dirty[0]).unwrap();
+        for name in ["second.jsx", "third.jsx"] {
+            fs::write(dirty[1].join(name), "new").unwrap();
+        }
+        let cancellation = OperationCancellation::new();
+        let _scope = cancellation.begin_scope();
+        cancellation.cancel();
+        let limited = ScannerOptions {
+            max_nodes_per_root: 1,
+            ..Default::default()
+        };
+        for (config, cancel, status) in [
+            (&limited, None, RootStatus::Overflowed),
+            (&options, Some(&cancellation), RootStatus::Cancelled),
+            (&options, None, RootStatus::Ready),
+        ] {
+            let owned = try_scan_file_list_root_with_owned_dirty_directories_controlled(
+                &path,
+                config,
+                &extensions,
+                snapshot.clone(),
+                &dirty,
+                cancel,
+            )
+            .unwrap();
+            let borrowed = scan_file_list_root_with_dirty_directories_controlled(
+                &id,
+                &path,
+                config,
+                &extensions,
+                Some(&snapshot),
+                &dirty,
+                cancel,
+            );
+            assert_eq!(owned.root.status, status);
+            assert_eq!(borrowed.root.status, status);
+            assert_eq!(owned.children, borrowed.children);
+            assert!(borrowed.change_summary.is_none());
+            let changes = owned.change_summary.unwrap();
+            if status == RootStatus::Ready {
+                assert_eq!(changes.added_count, 2);
+                assert_eq!(changes.removed_count, 2);
+                assert!(!owned.root.is_dirty);
+            } else {
+                assert_eq!(owned.children, *snapshot.children.as_ref().unwrap());
+                assert_eq!(owned.directory_states, snapshot.directory_states);
+                assert_eq!(changes, ScanChangeSummary::default());
+                assert!(owned.root.is_dirty);
+            }
+        }
     }
 
     #[test]

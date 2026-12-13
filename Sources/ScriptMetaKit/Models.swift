@@ -1534,6 +1534,9 @@ public nonisolated struct ScriptMetaBackupGeneration: Codable, Identifiable, Sen
     public var fileSize: UInt64
     public var reason: ScriptMetaBackupReason
     public var isCurrentFile: Bool
+    /// Never infer this from the position of the first surviving backup.
+    public var isInitial: Bool { initialGeneration == true }
+    var initialGeneration: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1543,6 +1546,7 @@ public nonisolated struct ScriptMetaBackupGeneration: Codable, Identifiable, Sen
         case fileSize = "file_size"
         case reason
         case isCurrentFile = "is_current_file"
+        case initialGeneration = "is_initial"
     }
 }
 

@@ -340,7 +340,7 @@ final class ScriptMetaKitAPITests: XCTestCase {
 
     func testRuntimeVersionIsOne() {
         XCTAssertEqual(ScriptMetaKitRuntime.apiVersion, 1)
-        XCTAssertEqual(ScriptMetaKitRuntime.packageVersion, "2.1.1")
+        XCTAssertEqual(ScriptMetaKitRuntime.packageVersion, "2.1.3")
     }
 
     func testRuntimeAcknowledgementSummaryIsConciseAndLinksToComponents() {
@@ -1332,6 +1332,11 @@ final class ScriptMetaKitAPITests: XCTestCase {
             rootIDs: ["A", "B"],
             mode: .metadataOnly
         )
+        let scoped = try await workspace.cachedScanResult(rootIDs: ["B"], mode: .metadataOnly)
+        XCTAssertEqual(scoped.roots.map(\.rootID), ["B"])
+        XCTAssertEqual(scoped.fileItems.map(\.scriptID), ["com.example.b"])
+        XCTAssertEqual(scoped.allItems.map(\.scriptID), ["com.example.b"])
+        XCTAssertEqual(scoped.catalogSnapshot?.candidateCache.records.map(\.rootID), ["B"])
         let result = try await workspace.scanRegisteredRoots(
             roots,
             replacingGroup: "registered",

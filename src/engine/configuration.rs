@@ -1,4 +1,5 @@
 use super::*;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EngineConfigurationChange {
@@ -186,10 +187,7 @@ impl ScriptMetaKitEngine {
                 root.state_revision = revision;
                 root.is_dirty = true;
             }
-            self.dirty_roots
-                .entry(root_id)
-                .or_default()
-                .requires_full_rescan = true;
+            self.dirty_roots.insert(root_id, DirtyRootState::full());
         }
     }
 }
