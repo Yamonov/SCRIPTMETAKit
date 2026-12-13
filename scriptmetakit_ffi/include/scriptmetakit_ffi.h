@@ -18,6 +18,7 @@ typedef enum SmkStatus {
     SMK_STATUS_CONFLICT = 6,
     /* Expected version/language/read-context mismatch; reload source files. */
     SMK_STATUS_CACHE_INCOMPATIBLE = 7,
+    SMK_STATUS_CACHE_INVALID = 8,
 } SmkStatus;
 
 typedef enum SmkWatchReconciliationDelivery {
@@ -829,6 +830,9 @@ SmkStatus smk_validate_edit_password_sha256_format(
 
 SmkStatus smk_engine_last_error(const SmkEngine *engine, SmkUtf8Slice *out_message);
 
+/* Opt in to progress per resolved update. Results remain keyed by input path. */
+SmkStatus smk_engine_set_group_update_progress(SmkEngine *engine, uint8_t enabled);
+
 SmkStatus smk_engine_set_resolve_macos_alias(SmkEngine *engine, uint8_t enabled);
 
 SmkStatus smk_engine_set_decompile_compiled_osa_during_scan(SmkEngine *engine, uint8_t enabled);
@@ -1203,6 +1207,12 @@ SmkStatus smk_scan_result_operation_info(
     SmkOperationInfo *out_info
 );
 
+/* Update summary for the returned items. The scan summary is separate. */
+SmkStatus smk_scan_result_update_operation_info(
+    const SmkScanResult *result,
+    SmkOperationInfo *out_info
+);
+
 SmkStatus smk_scan_result_file_issues(
     const SmkScanResult *result,
     SmkFileIssueSlice *out_issues
@@ -1308,6 +1318,14 @@ SmkStatus smk_engine_restore_scriptmeta_backup(
     SmkEditResult **out_result
 );
 
+/* Verify the original generation and restore it before clearing its history. */
+SmkStatus smk_engine_restore_initial_scriptmeta_backup(
+    SmkEngine *engine,
+    SmkUtf8Slice file_path,
+    SmkUtf8Slice backup_root_path,
+    SmkUtf8Slice generation_id
+);
+
 SmkStatus smk_engine_clear_scriptmeta_backups(
     SmkEngine *engine,
     SmkUtf8Slice file_path,
@@ -1360,6 +1378,12 @@ SmkStatus smk_edit_result_backup_record(
 SmkStatus smk_edit_result_backup_generations(
     const SmkEditResult *result,
     SmkScriptMetaBackupGenerationSlice *out_generations
+);
+
+/* Borrowed ID of the initial generation, empty if it is unavailable. */
+SmkStatus smk_edit_result_initial_backup_id(
+    const SmkEditResult *result,
+    SmkUtf8Slice *out_id
 );
 
 void smk_edit_result_free(SmkEditResult *result);

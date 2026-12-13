@@ -1,6 +1,7 @@
 import Foundation
 import ScriptMetaKitFFI
 
+nonisolated let smkStatusCacheInvalid = Int32(SMK_STATUS_CACHE_INVALID.rawValue)
 nonisolated let smkStatusCacheIncompatible = Int32(SMK_STATUS_CACHE_INCOMPATIBLE.rawValue)
 
 // Infrequent configuration/editing calls use owned UTF-8 or JSON responses.

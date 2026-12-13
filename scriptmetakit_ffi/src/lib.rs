@@ -1,6 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod edit_result;
 mod policy;
+mod scan_result;
 mod services;
 mod watch_control;
 pub use policy::SmkOperationalPolicy;
@@ -68,6 +70,7 @@ pub enum SmkStatus {
     Panic = 5,
     Conflict = 6,
     CacheIncompatible = 7,
+    CacheInvalid = 8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -931,6 +934,7 @@ pub struct SmkScanResult {
     change_info: SmkScanChangeInfo,
     file_entry_changes: Vec<SmkFileEntryChange>,
     operation_info: SmkOperationInfo,
+    update_operation_info: SmkOperationInfo,
     file_issues: Vec<SmkFileIssue>,
     watch_info: SmkWatchChangeInfo,
     watch_delivery_info: SmkWatchDeliveryInfo,
@@ -967,6 +971,7 @@ pub struct SmkEditResult {
     has_backup_record: u8,
     backup_record: SmkScriptMetaBackupRecord,
     backup_generations: Vec<SmkScriptMetaBackupGeneration>,
+    initial_backup_id: SmkUtf8Slice,
 }
 
 pub struct SmkScriptFileInspectionResult {
@@ -1302,6 +1307,22 @@ pub unsafe extern "C" fn smk_engine_last_error(
 ///
 /// `engine` must be a live engine handle returned by
 /// `smk_engine_create_default`.
+pub unsafe extern "C" fn smk_engine_set_group_update_progress(
+    engine: *mut SmkEngine,
+    enabled: u8,
+) -> SmkStatus {
+    ffi_guard(|| {
+        let mut state = engine_mut(engine)?;
+        state.clear_error();
+        state.engine.set_group_update_progress(enabled != 0);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// The engine must be a live handle returned by smk_engine_create_default.
 pub unsafe extern "C" fn smk_engine_set_resolve_macos_alias(
     engine: *mut SmkEngine,
     enabled: u8,
@@ -1832,50 +1853,20 @@ pub unsafe extern "C" fn smk_engine_scan_folders(
     check_updates: u8,
     out_result: *mut *mut SmkScanResult,
 ) -> SmkStatus {
-    let mut notification = empty_pending_watch_notification();
-    let status = ffi_guard(|| {
-        let mut engine = engine_mut(engine)?;
-        let out_result = out_mut(out_result)?;
-        *out_result = ptr::null_mut();
-        engine.clear_error();
-
-        let paths = utf8_path_slices(paths_ptr, path_count)?;
-        if paths.is_empty() {
-            let message = "folder path is empty".to_string();
-            engine.set_error(&message);
-            return Err((SmkStatus::InvalidArgument, message));
-        }
-
-        match scan_folders(
-            &mut engine.engine,
-            paths,
+    // SAFETY: The caller guarantees live input slices and a writable result slot.
+    unsafe {
+        run_ffi_scan(
+            engine,
+            RawScanTarget::Folders {
+                paths: paths_ptr,
+                count: path_count,
+            },
             check_updates != 0,
             None,
             ptr::null_mut(),
-        ) {
-            Ok(result) => {
-                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
-                    engine.set_error(&message);
-                    (SmkStatus::EngineError, message)
-                })?;
-                *out_result = Box::into_raw(Box::new(result));
-                Ok(())
-            }
-            Err(error) => {
-                let message = error.to_string();
-                engine.set_error(&message);
-                Err((SmkStatus::EngineError, message))
-            }
-        }
-    });
-
-    if status == SmkStatus::Panic {
-        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+            out_result,
+        )
     }
-    if status == SmkStatus::Ok {
-        emit_pending_watch_notification(notification);
-    }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -1897,50 +1888,20 @@ pub unsafe extern "C" fn smk_engine_scan_folders_with_progress(
     progress_context: *mut c_void,
     out_result: *mut *mut SmkScanResult,
 ) -> SmkStatus {
-    let mut notification = empty_pending_watch_notification();
-    let status = ffi_guard(|| {
-        let mut engine = engine_mut(engine)?;
-        let out_result = out_mut(out_result)?;
-        *out_result = ptr::null_mut();
-        engine.clear_error();
-
-        let paths = utf8_path_slices(paths_ptr, path_count)?;
-        if paths.is_empty() {
-            let message = "folder path is empty".to_string();
-            engine.set_error(&message);
-            return Err((SmkStatus::InvalidArgument, message));
-        }
-
-        match scan_folders(
-            &mut engine.engine,
-            paths,
+    // SAFETY: The caller guarantees live input slices and a writable result slot.
+    unsafe {
+        run_ffi_scan(
+            engine,
+            RawScanTarget::Folders {
+                paths: paths_ptr,
+                count: path_count,
+            },
             check_updates != 0,
             progress_callback,
             progress_context,
-        ) {
-            Ok(result) => {
-                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
-                    engine.set_error(&message);
-                    (SmkStatus::EngineError, message)
-                })?;
-                *out_result = Box::into_raw(Box::new(result));
-                Ok(())
-            }
-            Err(error) => {
-                let message = error.to_string();
-                engine.set_error(&message);
-                Err((SmkStatus::EngineError, message))
-            }
-        }
-    });
-
-    if status == SmkStatus::Panic {
-        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+            out_result,
+        )
     }
-    if status == SmkStatus::Ok {
-        emit_pending_watch_notification(notification);
-    }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -2157,44 +2118,17 @@ pub unsafe extern "C" fn smk_engine_scan_registered_roots(
     check_updates: u8,
     out_result: *mut *mut SmkScanResult,
 ) -> SmkStatus {
-    let mut notification = empty_pending_watch_notification();
-    let status = ffi_guard(|| {
-        let mut engine = engine_mut(engine)?;
-        let out_result = out_mut(out_result)?;
-        *out_result = ptr::null_mut();
-        engine.clear_error();
-        let scan_mode = scan_mode_from_u32(scan_mode)?;
-
-        match scan_registered_roots(
-            &mut engine.engine,
-            scan_mode,
+    // SAFETY: The caller guarantees live input slices and a writable result slot.
+    unsafe {
+        run_ffi_scan(
+            engine,
+            RawScanTarget::Registered { mode: scan_mode },
             check_updates != 0,
             None,
             ptr::null_mut(),
-        ) {
-            Ok(result) => {
-                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
-                    engine.set_error(&message);
-                    (SmkStatus::EngineError, message)
-                })?;
-                *out_result = Box::into_raw(Box::new(result));
-                Ok(())
-            }
-            Err(error) => {
-                let message = error.to_string();
-                engine.set_error(&message);
-                Err((SmkStatus::EngineError, message))
-            }
-        }
-    });
-
-    if status == SmkStatus::Panic {
-        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+            out_result,
+        )
     }
-    if status == SmkStatus::Ok {
-        emit_pending_watch_notification(notification);
-    }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -2214,46 +2148,21 @@ pub unsafe extern "C" fn smk_engine_scan_roots(
     check_updates: u8,
     out_result: *mut *mut SmkScanResult,
 ) -> SmkStatus {
-    let mut notification = empty_pending_watch_notification();
-    let status = ffi_guard(|| {
-        let mut engine = engine_mut(engine)?;
-        let out_result = out_mut(out_result)?;
-        *out_result = ptr::null_mut();
-        engine.clear_error();
-        let root_ids = root_ids_from_raw(root_ids_ptr, root_id_count)?;
-        let scan_mode = scan_mode_from_u32(scan_mode)?;
-
-        match scan_selected_roots(
-            &mut engine.engine,
-            root_ids,
-            scan_mode,
+    // SAFETY: The caller guarantees live input slices and a writable result slot.
+    unsafe {
+        run_ffi_scan(
+            engine,
+            RawScanTarget::Selected {
+                ids: root_ids_ptr,
+                count: root_id_count,
+                mode: scan_mode,
+            },
             check_updates != 0,
             None,
             ptr::null_mut(),
-        ) {
-            Ok(result) => {
-                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
-                    engine.set_error(&message);
-                    (SmkStatus::EngineError, message)
-                })?;
-                *out_result = Box::into_raw(Box::new(result));
-                Ok(())
-            }
-            Err(error) => {
-                let message = error.to_string();
-                engine.set_error(&message);
-                Err((SmkStatus::EngineError, message))
-            }
-        }
-    });
-
-    if status == SmkStatus::Panic {
-        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+            out_result,
+        )
     }
-    if status == SmkStatus::Ok {
-        emit_pending_watch_notification(notification);
-    }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -2307,44 +2216,17 @@ pub unsafe extern "C" fn smk_engine_scan_registered_roots_with_progress(
     progress_context: *mut c_void,
     out_result: *mut *mut SmkScanResult,
 ) -> SmkStatus {
-    let mut notification = empty_pending_watch_notification();
-    let status = ffi_guard(|| {
-        let mut engine = engine_mut(engine)?;
-        let out_result = out_mut(out_result)?;
-        *out_result = ptr::null_mut();
-        engine.clear_error();
-        let scan_mode = scan_mode_from_u32(scan_mode)?;
-
-        match scan_registered_roots(
-            &mut engine.engine,
-            scan_mode,
+    // SAFETY: The caller guarantees live input slices and a writable result slot.
+    unsafe {
+        run_ffi_scan(
+            engine,
+            RawScanTarget::Registered { mode: scan_mode },
             check_updates != 0,
             progress_callback,
             progress_context,
-        ) {
-            Ok(result) => {
-                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
-                    engine.set_error(&message);
-                    (SmkStatus::EngineError, message)
-                })?;
-                *out_result = Box::into_raw(Box::new(result));
-                Ok(())
-            }
-            Err(error) => {
-                let message = error.to_string();
-                engine.set_error(&message);
-                Err((SmkStatus::EngineError, message))
-            }
-        }
-    });
-
-    if status == SmkStatus::Panic {
-        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+            out_result,
+        )
     }
-    if status == SmkStatus::Ok {
-        emit_pending_watch_notification(notification);
-    }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -2362,46 +2244,21 @@ pub unsafe extern "C" fn smk_engine_scan_roots_with_progress(
     progress_context: *mut c_void,
     out_result: *mut *mut SmkScanResult,
 ) -> SmkStatus {
-    let mut notification = empty_pending_watch_notification();
-    let status = ffi_guard(|| {
-        let mut engine = engine_mut(engine)?;
-        let out_result = out_mut(out_result)?;
-        *out_result = ptr::null_mut();
-        engine.clear_error();
-        let root_ids = root_ids_from_raw(root_ids_ptr, root_id_count)?;
-        let scan_mode = scan_mode_from_u32(scan_mode)?;
-
-        match scan_selected_roots(
-            &mut engine.engine,
-            root_ids,
-            scan_mode,
+    // SAFETY: The caller guarantees live input slices and a writable result slot.
+    unsafe {
+        run_ffi_scan(
+            engine,
+            RawScanTarget::Selected {
+                ids: root_ids_ptr,
+                count: root_id_count,
+                mode: scan_mode,
+            },
             check_updates != 0,
             progress_callback,
             progress_context,
-        ) {
-            Ok(result) => {
-                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
-                    engine.set_error(&message);
-                    (SmkStatus::EngineError, message)
-                })?;
-                *out_result = Box::into_raw(Box::new(result));
-                Ok(())
-            }
-            Err(error) => {
-                let message = error.to_string();
-                engine.set_error(&message);
-                Err((SmkStatus::EngineError, message))
-            }
-        }
-    });
-
-    if status == SmkStatus::Panic {
-        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+            out_result,
+        )
     }
-    if status == SmkStatus::Ok {
-        emit_pending_watch_notification(notification);
-    }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -2758,13 +2615,10 @@ pub unsafe extern "C" fn smk_engine_load_cache_file_with_limit(
 }
 
 fn cache_load_error_status(error: &scriptmetakit::ScriptMetaKitError) -> SmkStatus {
-    if matches!(
-        error,
-        scriptmetakit::ScriptMetaKitError::CacheIncompatible(_)
-    ) {
-        SmkStatus::CacheIncompatible
-    } else {
-        SmkStatus::EngineError
+    match error {
+        scriptmetakit::ScriptMetaKitError::CacheIncompatible(_) => SmkStatus::CacheIncompatible,
+        scriptmetakit::ScriptMetaKitError::Cache(_) => SmkStatus::CacheInvalid,
+        _ => SmkStatus::EngineError,
     }
 }
 
@@ -3519,6 +3373,23 @@ pub unsafe extern "C" fn smk_scan_result_operation_info(
         let result = scan_result_ref(result)?;
         let out_info = out_mut(out_info)?;
         *out_info = result.operation_info;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `result` must be a live scan result handle. `out_info` must be a valid,
+/// writable pointer.
+pub unsafe extern "C" fn smk_scan_result_update_operation_info(
+    result: *const SmkScanResult,
+    out_info: *mut SmkOperationInfo,
+) -> SmkStatus {
+    ffi_guard(|| {
+        let result = scan_result_ref(result)?;
+        let out_info = out_mut(out_info)?;
+        *out_info = result.update_operation_info;
         Ok(())
     })
 }
@@ -4444,6 +4315,43 @@ pub unsafe extern "C" fn smk_edit_result_backup_generations(
 
 #[unsafe(no_mangle)]
 /// # Safety
+/// The returned UTF-8 slice borrows from the live result. Empty means that
+/// the index has no verifiable initial generation in the list.
+pub unsafe extern "C" fn smk_edit_result_initial_backup_id(
+    result: *const SmkEditResult,
+    out_id: *mut SmkUtf8Slice,
+) -> SmkStatus {
+    ffi_guard(|| {
+        *out_mut(out_id)? = edit_result_ref(result)?.initial_backup_id;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+/// The engine must be live and all input slices valid for this call.
+pub unsafe extern "C" fn smk_engine_restore_initial_scriptmeta_backup(
+    engine: *mut SmkEngine,
+    file_path: SmkUtf8Slice,
+    backup_root_path: SmkUtf8Slice,
+    generation_id: SmkUtf8Slice,
+) -> SmkStatus {
+    ffi_guard(|| {
+        let mut engine = engine_mut(engine)?;
+        engine.clear_error();
+        let path = path_from_slice(file_path)?;
+        let options = backup_options_from_slice(backup_root_path)?;
+        let id = required_str_from_slice(generation_id, "generation id")?;
+        scriptmetakit::restore_initial_scriptmeta_backup(&path, &options, id).map_err(|error| {
+            let message = error.to_string();
+            engine.set_error(&message);
+            (SmkStatus::EngineError, message)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
 ///
 /// `result` must be null or a live handle returned by this crate. Each non-null
 /// handle must be freed at most once.
@@ -4454,6 +4362,102 @@ pub unsafe extern "C" fn smk_edit_result_free(result: *mut SmkEditResult) {
             drop(Box::from_raw(result));
         }
     }
+}
+
+enum RawScanTarget {
+    Folders {
+        paths: *const SmkUtf8Slice,
+        count: usize,
+    },
+    Registered {
+        mode: u32,
+    },
+    Selected {
+        ids: *const SmkUtf8Slice,
+        count: usize,
+        mode: u32,
+    },
+}
+
+/// # Safety
+/// The engine, slices, optional callback context and result slot must satisfy
+/// the public scan entry point's lifetime and access requirements.
+unsafe fn run_ffi_scan(
+    engine: *mut SmkEngine,
+    target: RawScanTarget,
+    check_updates: bool,
+    progress_callback: SmkUpdateProgressCallback,
+    progress_context: *mut c_void,
+    out_result: *mut *mut SmkScanResult,
+) -> SmkStatus {
+    let mut notification = empty_pending_watch_notification();
+    let status = ffi_guard(|| {
+        let mut engine = engine_mut(engine)?;
+        let out_result = out_mut(out_result)?;
+        *out_result = ptr::null_mut();
+        engine.clear_error();
+
+        let result = match target {
+            RawScanTarget::Folders { paths, count } => {
+                let paths = utf8_path_slices(paths, count)?;
+                if paths.is_empty() {
+                    let message = "folder path is empty".to_string();
+                    engine.set_error(&message);
+                    return Err((SmkStatus::InvalidArgument, message));
+                }
+                scan_folders(
+                    &mut engine.engine,
+                    paths,
+                    check_updates,
+                    progress_callback,
+                    progress_context,
+                )
+            }
+            RawScanTarget::Registered { mode } => scan_selected_roots(
+                &mut engine.engine,
+                Vec::new(),
+                scan_mode_from_u32(mode)?,
+                check_updates,
+                progress_callback,
+                progress_context,
+            ),
+            RawScanTarget::Selected { ids, count, mode } => {
+                let root_ids = root_ids_from_raw(ids, count)?;
+                scan_selected_roots(
+                    &mut engine.engine,
+                    root_ids,
+                    scan_mode_from_u32(mode)?,
+                    check_updates,
+                    progress_callback,
+                    progress_context,
+                )
+            }
+        };
+        match result {
+            Ok(result) => {
+                notification = synchronize_running_watch_plan(&mut engine).map_err(|message| {
+                    engine.set_error(&message);
+                    (SmkStatus::EngineError, message)
+                })?;
+                *out_result = Box::into_raw(Box::new(result));
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                engine.set_error(&message);
+                Err((SmkStatus::EngineError, message))
+            }
+        }
+    });
+
+    if status == SmkStatus::Panic {
+        set_engine_error(engine, "panic crossed scriptmetakit_ffi boundary");
+    }
+    // Notify after the guard has released the engine so clients may re-enter.
+    if status == SmkStatus::Ok {
+        emit_pending_watch_notification(notification);
+    }
+    status
 }
 
 fn scan_folders(
@@ -4489,32 +4493,10 @@ fn scan_folders(
         .collect();
 
     engine.set_roots(roots)?;
-    let request = ScanRequest {
-        root_ids: Vec::new(),
-        mode: ScanMode::FileListAndMetadata,
-    };
-    let (scan_result, update_result) = if progress_callback.is_some() {
-        engine.scan_roots_and_check_updates_with_progress(request, check_updates, |progress| {
-            emit_update_progress(progress_callback, progress_context, &progress)
-        })?
-    } else {
-        engine.scan_roots_and_check_updates(request, check_updates)?
-    };
-
-    Ok(SmkScanResult::from_scan_result(scan_result, update_result))
-}
-
-fn scan_registered_roots(
-    engine: &mut ScriptMetaKitEngine,
-    scan_mode: ScanMode,
-    check_updates: bool,
-    progress_callback: SmkUpdateProgressCallback,
-    progress_context: *mut c_void,
-) -> scriptmetakit::ScriptMetaKitResult<SmkScanResult> {
     scan_selected_roots(
         engine,
         Vec::new(),
-        scan_mode,
+        ScanMode::FileListAndMetadata,
         check_updates,
         progress_callback,
         progress_context,
@@ -5046,827 +5028,6 @@ fn poll_watcher_scan(
     Err("native-watch feature is not enabled".to_string())
 }
 
-impl SmkScanResult {
-    fn from_scan_result(
-        scan_result: ScanResult,
-        update_result: Option<Arc<UpdateCheckResult>>,
-    ) -> Self {
-        let update_result = update_result
-            .as_deref()
-            .or(scan_result.update_check_result.as_deref());
-        let operation = update_result
-            .as_ref()
-            .map(|result| &result.operation)
-            .unwrap_or(&scan_result.operation);
-        let file_entry_capacity = total_file_entry_count(&scan_result);
-        let mut result = Self {
-            string_storage: Vec::new(),
-            string_index: BTreeMap::new(),
-            custom_metadata_values: Vec::new(),
-            custom_metadata_ranges: Default::default(),
-            preferred_languages: Vec::new(),
-            metadata_tags: Vec::new(),
-            metadata_diagnostics: Vec::new(),
-            item_presentations: Vec::new(),
-            file_item_presentations: Vec::new(),
-            file_entry_presentations: Vec::new(),
-            candidate_presentations: Vec::new(),
-            presentation_index: BTreeMap::new(),
-            catalog_info: SmkCatalogInfo::default(),
-            registered_root_signatures: scan_result
-                .catalog_snapshot
-                .as_ref()
-                .map_or_else(Vec::new, |snapshot| {
-                    Vec::with_capacity(snapshot.candidate_cache.registered_roots.len())
-                }),
-            roots: Vec::with_capacity(scan_result.roots.len()),
-            root_revisions: Vec::with_capacity(scan_result.roots.len()),
-            file_lists: Vec::with_capacity(scan_result.file_list_snapshots.len()),
-            file_list_details: Vec::with_capacity(scan_result.file_list_snapshots.len()),
-            file_list_directory_state_ranges: Vec::with_capacity(
-                scan_result.file_list_snapshots.len(),
-            ),
-            file_entries: Vec::with_capacity(file_entry_capacity),
-            directory_states: Vec::with_capacity(
-                scan_result
-                    .file_list_snapshots
-                    .iter()
-                    .map(|snapshot| snapshot.directory_states.len())
-                    .sum(),
-            ),
-            items: scan_result
-                .catalog_snapshot
-                .as_ref()
-                .map_or_else(Vec::new, |snapshot| {
-                    Vec::with_capacity(snapshot.all_items.len())
-                }),
-            file_items: scan_result
-                .catalog_snapshot
-                .as_ref()
-                .map_or_else(Vec::new, |snapshot| {
-                    Vec::with_capacity(snapshot.file_items.len())
-                }),
-            candidate_records: scan_result
-                .catalog_snapshot
-                .as_ref()
-                .map_or_else(Vec::new, |snapshot| {
-                    Vec::with_capacity(snapshot.candidate_cache.records.len())
-                }),
-            update_info: SmkUpdateCheckInfo::default(),
-            update_statuses: Vec::new(),
-            update_resolutions: Vec::new(),
-            update_failures: Vec::new(),
-            update_errors: Vec::new(),
-            latest_url_history_urls: Vec::new(),
-            change_info: SmkScanChangeInfo::default(),
-            file_entry_changes: Vec::new(),
-            operation_info: SmkOperationInfo::default(),
-            file_issues: Vec::with_capacity(scan_result.file_issues.len()),
-            watch_info: SmkWatchChangeInfo::default(),
-            watch_delivery_info: SmkWatchDeliveryInfo {
-                is_watch_update: bool_byte(
-                    scan_result.watch_change_batch.is_some() || scan_result.watch_reconciliation,
-                ),
-                is_reconciliation: bool_byte(scan_result.watch_reconciliation),
-                covers_all_watched_roots: bool_byte(scan_result.watch_covers_all_roots),
-            },
-            watch_events: Vec::new(),
-            ignored_watch_paths: Vec::new(),
-            watch_rename_candidates: Vec::new(),
-            watch_rescan_targets: Vec::new(),
-        };
-
-        for language in scan_result.preferred_languages.as_slice() {
-            let value = result.push_string(Some(language));
-            result.preferred_languages.push(value);
-        }
-        let root_indices: BTreeMap<_, _> = scan_result
-            .roots
-            .iter()
-            .enumerate()
-            .map(|(index, root)| (root.root_id.as_ref(), index))
-            .collect();
-        for root in &scan_result.roots {
-            result.push_root(root);
-        }
-        result.push_operation_info(operation);
-        for issue in &scan_result.file_issues {
-            result.push_file_issue(issue);
-        }
-
-        for snapshot in &scan_result.file_list_snapshots {
-            result.push_file_list(snapshot, &root_indices);
-        }
-
-        if let Some(snapshot) = scan_result.catalog_snapshot.as_ref() {
-            result.push_catalog_info(snapshot);
-            let mut all_item_indices = BTreeMap::new();
-            for item in &snapshot.all_items {
-                let item_key = std::sync::Arc::as_ptr(item) as usize;
-                let item_index = result.items.len();
-                result.push_script_item(item);
-                all_item_indices.insert(item_key, item_index);
-            }
-            for item in &snapshot.file_items {
-                let item_key = std::sync::Arc::as_ptr(item) as usize;
-                if let Some(item_index) = all_item_indices.get(&item_key) {
-                    result.file_items.push(result.items[*item_index]);
-                    let custom_range = result.custom_metadata_ranges[0]
-                        .get(*item_index)
-                        .copied()
-                        .unwrap_or_default();
-                    result.push_custom_metadata_range(
-                        1,
-                        result.file_item_presentations.len(),
-                        custom_range,
-                    );
-                    result
-                        .file_item_presentations
-                        .push(result.item_presentations[*item_index]);
-                } else {
-                    result.push_file_script_item(item);
-                }
-            }
-            for record in &snapshot.candidate_cache.records {
-                result.push_candidate_record(record);
-            }
-        }
-
-        if let Some(change_summary) = scan_result.change_summary.as_ref() {
-            result.push_change_summary(change_summary);
-        }
-        if let Some(batch) = scan_result.watch_change_batch.as_ref() {
-            result.push_watch_change_batch(batch);
-        }
-
-        if let Some(update_result) = update_result {
-            result.push_update_result(update_result);
-        }
-
-        result.finish_string_storage();
-        result.presentation_index.clear();
-        result
-    }
-
-    fn from_update_result(update_result: &UpdateCheckResult) -> Self {
-        let mut result = Self {
-            string_storage: Vec::new(),
-            string_index: BTreeMap::new(),
-            custom_metadata_values: Vec::new(),
-            custom_metadata_ranges: Default::default(),
-            preferred_languages: Vec::new(),
-            metadata_tags: Vec::new(),
-            metadata_diagnostics: Vec::new(),
-            item_presentations: Vec::new(),
-            file_item_presentations: Vec::new(),
-            file_entry_presentations: Vec::new(),
-            candidate_presentations: Vec::new(),
-            presentation_index: BTreeMap::new(),
-            catalog_info: SmkCatalogInfo::default(),
-            registered_root_signatures: Vec::new(),
-            roots: Vec::new(),
-            root_revisions: Vec::new(),
-            file_lists: Vec::new(),
-            file_list_details: Vec::new(),
-            file_list_directory_state_ranges: Vec::new(),
-            file_entries: Vec::new(),
-            directory_states: Vec::new(),
-            items: Vec::new(),
-            file_items: Vec::new(),
-            candidate_records: Vec::new(),
-            update_info: SmkUpdateCheckInfo::default(),
-            update_statuses: Vec::new(),
-            update_resolutions: Vec::new(),
-            update_failures: Vec::new(),
-            update_errors: Vec::new(),
-            latest_url_history_urls: Vec::new(),
-            change_info: SmkScanChangeInfo::default(),
-            file_entry_changes: Vec::new(),
-            operation_info: SmkOperationInfo::default(),
-            file_issues: Vec::new(),
-            watch_info: SmkWatchChangeInfo::default(),
-            watch_delivery_info: SmkWatchDeliveryInfo::default(),
-            watch_events: Vec::new(),
-            ignored_watch_paths: Vec::new(),
-            watch_rename_candidates: Vec::new(),
-            watch_rescan_targets: Vec::new(),
-        };
-        result.push_operation_info(&update_result.operation);
-        result.push_update_result(update_result);
-        result.finish_string_storage();
-        result.presentation_index.clear();
-        result
-    }
-
-    fn push_root(&mut self, root: &RootSnapshot) {
-        let root_index = self.roots.len();
-        let (has_last_loaded_at, last_loaded_at) = optional_u64(root.last_loaded_at);
-        let (has_last_event_at, last_event_at) = optional_u64(root.last_event_at);
-        let ffi_root = SmkRootSnapshot {
-            root_id: self.push_string(Some(root.root_id.as_ref())),
-            path: self.push_path(&root.path),
-            status: static_slice(root_status(root.status)),
-            is_dirty: bool_byte(root.is_dirty),
-            has_last_loaded_at,
-            last_loaded_at,
-            has_last_event_at,
-            last_event_at,
-            item_count: root.item_count,
-            error_code: self.push_string(root.error.as_ref().map(|error| error.code.as_str())),
-            error_message: self
-                .push_string(root.error.as_ref().map(|error| error.message.as_str())),
-        };
-        self.roots.push(ffi_root);
-        let workspace_epoch = self.push_string(Some(&root.state_revision.workspace_epoch));
-        self.root_revisions.push(SmkRootSnapshotRevision {
-            root_index,
-            workspace_epoch,
-            sequence: root.state_revision.sequence,
-        });
-    }
-
-    fn push_catalog_info(&mut self, snapshot: &ScriptMetaCatalogSnapshot) {
-        let source_revision = snapshot.source_revision.to_string();
-        self.catalog_info = SmkCatalogInfo {
-            has_catalog: 1,
-            source_revision: self.push_string(Some(source_revision.as_str())),
-            candidate_cache_schema_version: snapshot.candidate_cache.schema_version,
-            candidate_cache_built_at: snapshot.candidate_cache.built_at,
-        };
-        for signature in &snapshot.candidate_cache.registered_roots {
-            let ffi_signature = SmkRegisteredRootSignature {
-                root_id: self.push_string(Some(signature.root_id.as_ref())),
-                path: self.push_path(&signature.path),
-            };
-            self.registered_root_signatures.push(ffi_signature);
-        }
-    }
-
-    fn push_operation_info(&mut self, operation: &OperationSummary) {
-        self.operation_info = SmkOperationInfo {
-            status: static_slice(operation_status(operation.status)),
-            total_units: operation.total_units,
-            completed_units: operation.completed_units,
-            failed_units: operation.failed_units,
-            cancelled: bool_byte(operation.cancelled),
-            timed_out: bool_byte(operation.timed_out),
-            reason_code: self.push_string(operation.reason_code.as_deref()),
-            message: self.push_string(operation.message.as_deref()),
-        };
-    }
-
-    fn push_file_issue(&mut self, issue: &FileIssue) {
-        let ffi_issue = SmkFileIssue {
-            has_root_id: bool_byte(issue.root_id.is_some()),
-            root_id: self.push_string(issue.root_id.as_deref()),
-            path: self.push_path(&issue.path),
-            code: self.push_string(Some(issue.code.as_str())),
-            message: self.push_string(Some(issue.message.as_str())),
-            path_kind: self.push_string(issue.path_kind.as_deref()),
-            resolution_status: self.push_string(issue.resolution_status.as_deref()),
-            is_directory: bool_byte(issue.is_directory),
-        };
-        self.file_issues.push(ffi_issue);
-    }
-
-    fn push_file_list(
-        &mut self,
-        snapshot: &FileListSnapshot,
-        root_indices: &BTreeMap<&str, usize>,
-    ) {
-        let first_child_index = self.file_entries.len();
-        let child_count = snapshot
-            .children
-            .as_ref()
-            .map_or(0, |children| self.push_file_entries(children));
-        let first_directory_state_index = self.directory_states.len();
-        for (path, state) in &snapshot.directory_states {
-            let ffi_state = self.directory_state(path, state);
-            self.directory_states.push(ffi_state);
-        }
-        let directory_state_count = self.directory_states.len() - first_directory_state_index;
-        self.file_list_directory_state_ranges
-            .push(SmkFileListDirectoryStateRange {
-                first_directory_state_index,
-                directory_state_count,
-            });
-        let root_index = root_indices
-            .get(snapshot.root.root_id.as_ref())
-            .copied()
-            .unwrap_or(usize::MAX);
-        let file_list_index = self.file_lists.len();
-        self.file_lists.push(SmkFileListSnapshot {
-            root_index,
-            first_child_index,
-            child_count,
-            truncated: bool_byte(snapshot.truncated),
-        });
-        let workspace_epoch = self.push_string(Some(&snapshot.content_revision.workspace_epoch));
-        self.file_list_details.push(SmkFileListSnapshotDetails {
-            file_list_index,
-            has_children: bool_byte(snapshot.children.is_some()),
-            workspace_epoch,
-            content_sequence: snapshot.content_revision.sequence,
-        });
-    }
-
-    fn directory_state(&mut self, path: &str, state: &DirectoryState) -> SmkDirectoryStateEntry {
-        let (has_modification_time_millis, modification_time_millis) =
-            optional_u64(state.modification_time_millis);
-        SmkDirectoryStateEntry {
-            path: self.push_string(Some(path)),
-            has_modification_time_millis,
-            modification_time_millis,
-            child_count: state.child_count,
-            child_fingerprint: state.child_fingerprint,
-            has_identity: bool_byte(state.identity.is_some()),
-            identity: state
-                .identity
-                .as_ref()
-                .map(|identity| self.file_identity(identity))
-                .unwrap_or_default(),
-        }
-    }
-
-    fn push_file_entries(&mut self, entries: &[FileSystemEntry]) -> usize {
-        let first_entry_index = self.file_entries.len();
-        for entry in entries {
-            let scriptmeta_item = entry
-                .scriptmeta_item
-                .as_ref()
-                .map(|item| self.script_item(item))
-                .unwrap_or_default();
-            let ffi_entry = SmkFileEntry {
-                display_path: self.push_path(&entry.display_path),
-                resolved_path: self.push_path(&entry.resolved_path),
-                path_kind: static_slice(entry.path_kind.as_str()),
-                resolution_status: static_slice(entry.resolution_status.as_str()),
-                resolution_message: self.push_string(entry.resolution_message.as_deref()),
-                is_directory: bool_byte(entry.is_directory),
-                has_file_size: bool_byte(entry.file_size.is_some()),
-                file_size: entry.file_size.unwrap_or_default(),
-                has_content_modified_at: bool_byte(entry.content_modified_at.is_some()),
-                content_modified_at: entry.content_modified_at.unwrap_or_default(),
-                has_identity: bool_byte(entry.identity.is_some()),
-                identity: entry
-                    .identity
-                    .as_ref()
-                    .map(|identity| self.file_identity(identity))
-                    .unwrap_or_default(),
-                runtime_kind: entry.runtime_kind.map_or_else(SmkUtf8Slice::empty, |kind| {
-                    static_slice(script_runtime_kind(kind))
-                }),
-                shebang: self.push_string(entry.shebang.as_deref()),
-                has_scriptmeta: bool_byte(entry.has_scriptmeta),
-                has_scriptmeta_edit_password: bool_byte(entry.has_scriptmeta_edit_password),
-                is_file_locked: bool_byte(entry.is_file_locked),
-                is_read_only: bool_byte(entry.is_read_only),
-                can_edit_scriptmeta: bool_byte(entry.can_edit_scriptmeta),
-                can_append_scriptmeta: bool_byte(entry.can_append_scriptmeta),
-                scriptmeta_edit_state: static_slice(entry.scriptmeta_edit_state.as_str()),
-                has_scriptmeta_item: bool_byte(entry.scriptmeta_item.is_some()),
-                scriptmeta_item,
-                first_child_index: 0,
-                child_count: 0,
-            };
-            let presentation = entry
-                .scriptmeta_item
-                .as_ref()
-                .map(|item| self.metadata_presentation(item))
-                .unwrap_or_default();
-            self.push_custom_metadata_range(2, self.file_entry_presentations.len(), presentation.1);
-            self.file_entry_presentations.push(presentation.0);
-            self.file_entries.push(ffi_entry);
-        }
-
-        for (offset, entry) in entries.iter().enumerate() {
-            let entry_index = first_entry_index + offset;
-            let first_child_index = self.file_entries.len();
-            let child_count = self.push_file_entries(&entry.children);
-            self.file_entries[entry_index].first_child_index = first_child_index;
-            self.file_entries[entry_index].child_count = child_count;
-        }
-        entries.len()
-    }
-
-    fn push_script_item(&mut self, item: &ScriptMetaItem) {
-        let ffi_item = self.script_item(item);
-        self.items.push(ffi_item);
-        let presentation = self.metadata_presentation(item);
-        self.push_custom_metadata_range(0, self.item_presentations.len(), presentation.1);
-        self.item_presentations.push(presentation.0);
-    }
-
-    fn push_file_script_item(&mut self, item: &ScriptMetaItem) {
-        let ffi_item = self.script_item(item);
-        self.file_items.push(ffi_item);
-        let presentation = self.metadata_presentation(item);
-        self.push_custom_metadata_range(1, self.file_item_presentations.len(), presentation.1);
-        self.file_item_presentations.push(presentation.0);
-    }
-
-    fn script_item(&mut self, item: &ScriptMetaItem) -> SmkScriptItem {
-        SmkScriptItem {
-            root_id: self.push_string(Some(item.root_id.as_ref())),
-            file_path: self.push_path(&item.file_path),
-            identity_path: self.push_path(&item.identity_path),
-            runtime_kind: item.runtime_kind.map_or_else(SmkUtf8Slice::empty, |kind| {
-                static_slice(script_runtime_kind(kind))
-            }),
-            shebang: self.push_string(item.shebang.as_deref()),
-            script_id: self.push_string(Some(item.script_id.as_str())),
-            version: self.push_string(item.version.as_deref()),
-            name: self.push_string(item.name.as_deref()),
-            description: self.push_string(item.description.as_deref()),
-            target_app: self.push_string(item.target_app.as_deref()),
-            min_target_version: self.push_string(item.min_target_version.as_deref()),
-            meta_url: self.push_url(item.meta_url.as_ref()),
-            author: self.push_string(item.author.as_deref()),
-            release_date: self.push_string(item.release_date.as_deref()),
-            edit_password_sha256: self.push_string(item.edit_password_sha256.as_deref()),
-            has_scriptmeta: bool_byte(item.has_scriptmeta),
-            has_scriptmeta_edit_password: bool_byte(item.has_scriptmeta_edit_password),
-            is_file_locked: bool_byte(item.is_file_locked),
-            is_read_only: bool_byte(item.is_read_only),
-            can_edit_scriptmeta: bool_byte(item.can_edit_scriptmeta),
-            can_append_scriptmeta: bool_byte(item.can_append_scriptmeta),
-            scriptmeta_edit_state: static_slice(item.scriptmeta_edit_state.as_str()),
-        }
-    }
-
-    fn push_custom_metadata_range(
-        &mut self,
-        collection: usize,
-        index: usize,
-        range: SmkCustomMetadataRange,
-    ) {
-        let ranges = &mut self.custom_metadata_ranges[collection];
-        if range.value_count != 0 || !ranges.is_empty() {
-            ranges.resize(index, SmkCustomMetadataRange::default());
-            ranges.push(range);
-        }
-    }
-
-    fn metadata_presentation(
-        &mut self,
-        item: &ScriptMetaItem,
-    ) -> (SmkMetadataPresentation, SmkCustomMetadataRange) {
-        let key = std::ptr::from_ref(item) as usize;
-        if let Some(value) = self.presentation_index.get(&key) {
-            return *value;
-        }
-        let value = &item.presentation;
-        let first_value_index = self.custom_metadata_values.len();
-        for (key, values) in &value.custom_fields {
-            let key = self.push_string(Some(key));
-            for value in values {
-                let value = self.push_string(Some(value));
-                self.custom_metadata_values
-                    .push(SmkCustomMetadataValue { key, value });
-            }
-        }
-        let custom_range = SmkCustomMetadataRange {
-            first_value_index,
-            value_count: self.custom_metadata_values.len() - first_value_index,
-        };
-        let first_tag_index = self.metadata_tags.len();
-        for tag in &value.tags {
-            let tag = self.push_string(Some(tag));
-            self.metadata_tags.push(tag);
-        }
-        let first_diagnostic_index = self.metadata_diagnostics.len();
-        for diagnostic in &value.diagnostics {
-            let diagnostic = SmkMetadataDiagnostic {
-                code: self.push_string(Some(&diagnostic.code)),
-                field: self.push_string(Some(&diagnostic.field)),
-                language: self.push_string(diagnostic.language.as_deref()),
-                line: diagnostic.line.unwrap_or_default(),
-                has_line: bool_byte(diagnostic.line.is_some()),
-            };
-            self.metadata_diagnostics.push(diagnostic);
-        }
-        let presentation = SmkMetadataPresentation {
-            default_language: self.push_string(value.default_language.as_deref()),
-            name_language: self.push_string(value.name_language.as_deref()),
-            author_language: self.push_string(value.author_language.as_deref()),
-            description_language: self.push_string(value.description_language.as_deref()),
-            first_tag_index,
-            tag_count: self.metadata_tags.len() - first_tag_index,
-            first_diagnostic_index,
-            diagnostic_count: self.metadata_diagnostics.len() - first_diagnostic_index,
-        };
-        self.presentation_index
-            .insert(key, (presentation, custom_range));
-        (presentation, custom_range)
-    }
-
-    fn push_candidate_record(&mut self, record: &CandidateRecord) {
-        let ffi_record = self.candidate_record(record);
-        self.candidate_records.push(ffi_record);
-        let presentation = record
-            .item
-            .as_ref()
-            .map(|item| self.metadata_presentation(item))
-            .unwrap_or_default();
-        self.push_custom_metadata_range(3, self.candidate_presentations.len(), presentation.1);
-        self.candidate_presentations.push(presentation.0);
-    }
-
-    fn candidate_record(&mut self, record: &CandidateRecord) -> SmkCandidateRecord {
-        let (has_file_size, file_size) = optional_u64(record.file_size);
-        let (has_content_modified_at, content_modified_at) =
-            optional_u64(record.content_modified_at);
-        let item = record
-            .item
-            .as_ref()
-            .map(|item| self.script_item(item))
-            .unwrap_or_default();
-        SmkCandidateRecord {
-            root_id: self.push_string(Some(record.root_id.as_ref())),
-            root_path: self.push_path(&record.root_path),
-            file_path: self.push_path(&record.file_path),
-            identity_path: self.push_path(&record.identity_path),
-            path_kind: static_slice(record.path_kind.as_str()),
-            resolution_status: static_slice(record.resolution_status.as_str()),
-            resolution_message: self.push_string(record.resolution_message.as_deref()),
-            runtime_kind: record
-                .runtime_kind
-                .map_or_else(SmkUtf8Slice::empty, |kind| {
-                    static_slice(script_runtime_kind(kind))
-                }),
-            shebang: self.push_string(record.shebang.as_deref()),
-            has_scriptmeta: bool_byte(record.has_scriptmeta),
-            has_scriptmeta_edit_password: bool_byte(record.has_scriptmeta_edit_password),
-            is_file_locked: bool_byte(record.is_file_locked),
-            is_read_only: bool_byte(record.is_read_only),
-            can_edit_scriptmeta: bool_byte(record.can_edit_scriptmeta),
-            can_append_scriptmeta: bool_byte(record.can_append_scriptmeta),
-            scriptmeta_edit_state: static_slice(record.scriptmeta_edit_state.as_str()),
-            has_file_size,
-            file_size,
-            has_content_modified_at,
-            content_modified_at,
-            has_item: bool_byte(record.item.is_some()),
-            item,
-        }
-    }
-
-    fn push_change_summary(&mut self, summary: &ScanChangeSummary) {
-        self.change_info = SmkScanChangeInfo {
-            has_change_summary: 1,
-            added_count: summary.added_count,
-            removed_count: summary.removed_count,
-            modified_count: summary.modified_count,
-        };
-        self.file_entry_changes.reserve(summary.changes.len());
-        for change in &summary.changes {
-            self.push_file_entry_change(change);
-        }
-    }
-
-    fn push_file_entry_change(&mut self, change: &FileEntryChange) {
-        let entry = SmkFileEntryChange {
-            root_id: self.push_string(Some(change.root_id.as_ref())),
-            kind: static_slice(file_entry_change_kind(change.kind)),
-            display_path: self.push_path(&change.display_path),
-            resolved_path: self.push_path(&change.resolved_path),
-            path_kind: static_slice(change.path_kind.as_str()),
-            resolution_status: static_slice(change.resolution_status.as_str()),
-            resolution_message: self.push_string(change.resolution_message.as_deref()),
-            is_directory: bool_byte(change.is_directory),
-            has_file_size: bool_byte(change.file_size.is_some()),
-            file_size: change.file_size.unwrap_or_default(),
-            has_content_modified_at: bool_byte(change.content_modified_at.is_some()),
-            content_modified_at: change.content_modified_at.unwrap_or_default(),
-            has_identity: bool_byte(change.identity.is_some()),
-            identity: change
-                .identity
-                .as_ref()
-                .map(|identity| self.file_identity(identity))
-                .unwrap_or_default(),
-            runtime_kind: change
-                .runtime_kind
-                .map_or_else(SmkUtf8Slice::empty, |kind| {
-                    static_slice(script_runtime_kind(kind))
-                }),
-            shebang: self.push_string(change.shebang.as_deref()),
-            has_scriptmeta: bool_byte(change.has_scriptmeta),
-            has_scriptmeta_edit_password: bool_byte(change.has_scriptmeta_edit_password),
-            is_file_locked: bool_byte(change.is_file_locked),
-            is_read_only: bool_byte(change.is_read_only),
-            can_edit_scriptmeta: bool_byte(change.can_edit_scriptmeta),
-            can_append_scriptmeta: bool_byte(change.can_append_scriptmeta),
-            scriptmeta_edit_state: static_slice(change.scriptmeta_edit_state.as_str()),
-        };
-        self.file_entry_changes.push(entry);
-    }
-
-    fn push_watch_change_batch(&mut self, batch: &RootChangeBatch) {
-        let rescan_target_count = batch
-            .affected_roots
-            .iter()
-            .map(|root| root.rescan_targets.len())
-            .sum();
-        self.watch_info = SmkWatchChangeInfo {
-            has_watch_change: 1,
-            overflowed: bool_byte(batch.overflowed),
-            path_count: batch.paths.len(),
-            affected_root_count: batch.affected_roots.len(),
-            event_count: batch.events.len(),
-            ignored_path_count: batch.ignored_paths.len(),
-            rename_candidate_count: batch.rename_candidates.len(),
-            rescan_target_count,
-        };
-        for event in &batch.events {
-            let event = self.watch_event(event);
-            self.watch_events.push(event);
-        }
-        for ignored in &batch.ignored_paths {
-            let ignored = self.ignored_watch_path(ignored);
-            self.ignored_watch_paths.push(ignored);
-        }
-        for candidate in &batch.rename_candidates {
-            let candidate = self.watch_rename_candidate(candidate);
-            self.watch_rename_candidates.push(candidate);
-        }
-        for target in batch
-            .affected_roots
-            .iter()
-            .flat_map(|root| root.rescan_targets.iter())
-        {
-            let target = self.watch_rescan_target(target);
-            self.watch_rescan_targets.push(target);
-        }
-    }
-
-    fn watch_event(&mut self, event: &WatchPathEvent) -> SmkWatchPathEvent {
-        SmkWatchPathEvent {
-            root_id: self.push_string(Some(event.root_id.as_ref())),
-            path: self.push_path(&event.path),
-            kind: static_slice(watch_path_event_kind(event.kind)),
-            is_directory: bool_byte(event.is_directory),
-            rescan_directory: self.push_path(&event.rescan_directory),
-        }
-    }
-
-    fn ignored_watch_path(&mut self, ignored: &IgnoredWatchPath) -> SmkIgnoredWatchPath {
-        SmkIgnoredWatchPath {
-            has_root_id: bool_byte(ignored.root_id.is_some()),
-            root_id: self.push_string(ignored.root_id.as_deref()),
-            path: self.push_path(&ignored.path),
-            reason: static_slice(watch_ignore_reason(ignored.reason)),
-        }
-    }
-
-    fn watch_rename_candidate(
-        &mut self,
-        candidate: &WatchRenameCandidate,
-    ) -> SmkWatchRenameCandidate {
-        SmkWatchRenameCandidate {
-            root_id: self.push_string(Some(candidate.root_id.as_ref())),
-            old_path: self.push_path(&candidate.old_path),
-            new_path: self.push_path(&candidate.new_path),
-            confidence: static_slice(watch_rename_confidence(candidate.confidence)),
-        }
-    }
-
-    fn watch_rescan_target(&mut self, target: &WatchRescanTarget) -> SmkWatchRescanTarget {
-        SmkWatchRescanTarget {
-            root_id: self.push_string(Some(target.root_id.as_ref())),
-            path: self.push_path(&target.path),
-            reason: static_slice(watch_rescan_reason(target.reason)),
-        }
-    }
-
-    fn file_identity(&mut self, identity: &FileIdentity) -> SmkFileIdentity {
-        let (has_file_size, file_size) = optional_u64(identity.file_size);
-        let (has_content_modified_at, content_modified_at) =
-            optional_u64(identity.content_modified_at);
-        SmkFileIdentity {
-            stable_id: self.push_string(Some(identity.stable_id.as_str())),
-            volume_id: self.push_string(identity.volume_id.as_deref()),
-            file_id: self.push_string(identity.file_id.as_deref()),
-            has_file_size,
-            file_size,
-            has_content_modified_at,
-            content_modified_at,
-        }
-    }
-
-    fn push_update_result(&mut self, update_result: &UpdateCheckResult) {
-        self.update_info = SmkUpdateCheckInfo {
-            has_update_check: 1,
-            checked_at: update_result.checked_at,
-        };
-        self.update_statuses
-            .reserve(update_result.statuses_by_item_id.len());
-        self.update_resolutions
-            .reserve(update_result.resolutions_by_item_id.len());
-        self.update_failures
-            .reserve(update_result.failures_by_item_id.len());
-        self.update_errors
-            .reserve(update_result.errors_by_item_id.len());
-        self.latest_url_history_urls.reserve(
-            update_result
-                .resolutions_by_item_id
-                .values()
-                .map(|resolution| resolution.latest_url_history.len())
-                .sum(),
-        );
-
-        for (item_id, status) in &update_result.statuses_by_item_id {
-            let entry = SmkUpdateStatusEntry {
-                item_id: self.push_string(Some(item_id.as_str())),
-                status: static_slice(update_status(*status)),
-            };
-            self.update_statuses.push(entry);
-        }
-
-        for (item_id, resolution) in &update_result.resolutions_by_item_id {
-            self.push_distribution_resolution(item_id, resolution);
-        }
-
-        for (item_id, failure) in &update_result.failures_by_item_id {
-            self.push_update_failure(item_id, failure);
-        }
-
-        for (item_id, message) in &update_result.errors_by_item_id {
-            let entry = SmkUpdateErrorEntry {
-                item_id: self.push_string(Some(item_id.as_str())),
-                message: self.push_string(Some(message.as_str())),
-            };
-            self.update_errors.push(entry);
-        }
-    }
-
-    fn push_distribution_resolution(&mut self, item_id: &str, resolution: &DistributionResolution) {
-        let first_latest_url_history_index = self.latest_url_history_urls.len();
-        for url in &resolution.latest_url_history {
-            let slice = self.push_url(Some(url));
-            self.latest_url_history_urls.push(slice);
-        }
-        let (has_redirect_count, redirect_count) = optional_u32(resolution.redirect_count);
-        let entry = SmkDistributionResolutionEntry {
-            item_id: self.push_string(Some(item_id)),
-            latest_version: self.push_string(resolution.latest_version.as_deref()),
-            latest_page_url: self.push_url(resolution.latest_page_url.as_ref()),
-            final_page_url: self.push_url(Some(&resolution.final_page_url)),
-            first_latest_url_history_index,
-            latest_url_history_count: resolution.latest_url_history.len(),
-            checked_at: resolution.checked_at,
-            is_unresolved: bool_byte(resolution.is_unresolved),
-            note: self.push_string(resolution.note.as_deref()),
-            has_redirect_count,
-            redirect_count,
-        };
-        self.update_resolutions.push(entry);
-    }
-
-    fn push_update_failure(&mut self, item_id: &str, failure: &UpdateFailure) {
-        let entry = SmkUpdateFailureEntry {
-            item_id: self.push_string(Some(item_id)),
-            code: self.push_string(Some(failure.code.as_str())),
-            message: self.push_string(Some(failure.message.as_str())),
-            file_path: self.push_path(&failure.file_path),
-            script_id: self.push_string(Some(failure.script_id.as_str())),
-            current_version: self.push_string(failure.current_version.as_deref()),
-            meta_url: self.push_url(failure.meta_url.as_ref()),
-            source_url: self.push_url(failure.source_url.as_ref()),
-            checked_at: failure.checked_at,
-        };
-        self.update_failures.push(entry);
-    }
-
-    fn push_string(&mut self, value: Option<&str>) -> SmkUtf8Slice {
-        let Some(value) = value.filter(|value| !value.is_empty()) else {
-            return SmkUtf8Slice::empty();
-        };
-        if let Some(slice) = self.string_index.get(value) {
-            return *slice;
-        }
-        let value: Box<str> = value.into();
-        let slice = borrowed_slice(value.as_bytes());
-        self.string_index.insert(value, slice);
-        slice
-    }
-
-    fn finish_string_storage(&mut self) {
-        // Moving each Box keeps its byte address stable. The interner's keys
-        // become the result's storage without a second copy or oversized arena.
-        self.string_storage
-            .extend(std::mem::take(&mut self.string_index).into_keys());
-    }
-
-    fn push_path(&mut self, path: &Path) -> SmkUtf8Slice {
-        let value = path.to_string_lossy();
-        self.push_string(Some(value.as_ref()))
-    }
-
-    fn push_url(&mut self, url: Option<&Url>) -> SmkUtf8Slice {
-        self.push_string(url.map(Url::as_str))
-    }
-}
-
 impl SmkScriptIdUniquenessResult {
     fn from_report(report: &scriptmetakit::ScriptIdUniquenessReport) -> Self {
         let string_capacity = report
@@ -5924,253 +5085,6 @@ impl SmkScriptIdUniquenessResult {
 
     fn push_string(&mut self, value: &str) -> SmkUtf8Slice {
         push_stable_string(&mut self.string_storage, &mut self.string_overflow, value)
-    }
-}
-
-impl SmkEditResult {
-    fn empty(string_capacity: usize, generation_capacity: usize) -> Self {
-        Self {
-            string_storage: Vec::with_capacity(string_capacity),
-            string_overflow: Vec::new(),
-            custom_metadata_json: SmkUtf8Slice::empty(),
-            text: SmkUtf8Slice::empty(),
-            file_write_result: SmkScriptMetadataFileWriteResult::default(),
-            edit_read_result: SmkScriptMetadataEditReadResult::default(),
-            edit_preview_result: SmkScriptMetadataEditPreviewResult::default(),
-            existing_lines: Vec::new(),
-            unknown_lines: Vec::new(),
-            metadata_extensions: SmkMetadataEditExtensions::default(),
-            localized_names: Vec::new(),
-            localized_authors: Vec::new(),
-            metadata_tags: Vec::new(),
-            metadata_diagnostics: Vec::new(),
-            has_backup_record: 0,
-            backup_record: SmkScriptMetaBackupRecord::default(),
-            backup_generations: Vec::with_capacity(generation_capacity),
-        }
-    }
-
-    fn from_text(text: &str) -> Self {
-        let mut result = Self::empty(text.len(), 0);
-        result.text = result.push_string(Some(text));
-        result
-    }
-
-    fn from_owned_text(text: String) -> Self {
-        let mut result = Self::empty(0, 0);
-        result.string_storage = text.into_bytes();
-        result.text = borrowed_slice(&result.string_storage);
-        result
-    }
-
-    fn from_file_write_result(value: &KitScriptMetadataFileWriteResult) -> Self {
-        let capacity = file_write_result_string_bytes(value);
-        let mut result = Self::empty(capacity, 0);
-        result.file_write_result = result.file_write_result(value);
-        result
-    }
-
-    fn from_edit_read_result(
-        value: &KitScriptMetadataEditReadResult,
-    ) -> Result<Self, serde_json::Error> {
-        let capacity = edit_read_result_string_bytes(value);
-        let mut result = Self::empty(capacity, 0);
-        result.edit_read_result = result.edit_read_result(value);
-        if !value.draft.custom_fields.is_empty() {
-            let json = serde_json::to_string(&value.draft.custom_fields)?;
-            result.custom_metadata_json = result.push_string(Some(&json));
-        }
-        for line in &value.existing_lines {
-            let line = result.push_string(Some(line.as_str()));
-            result.existing_lines.push(line);
-        }
-        for line in &value.unknown_lines {
-            let line = result.push_string(Some(line.as_str()));
-            result.unknown_lines.push(line);
-        }
-        if let Some(extensions) = &value.draft.extensions {
-            let default_language = result.push_string(extensions.default_language.as_deref());
-            for (language, value) in &extensions.names {
-                let item = SmkLocalizedText {
-                    language: result.push_string(Some(language)),
-                    value: result.push_string(Some(value)),
-                };
-                result.localized_names.push(item);
-            }
-            for (language, value) in &extensions.authors {
-                let item = SmkLocalizedText {
-                    language: result.push_string(Some(language)),
-                    value: result.push_string(Some(value)),
-                };
-                result.localized_authors.push(item);
-            }
-            for tag in &extensions.tags {
-                let tag = result.push_string(Some(tag));
-                result.metadata_tags.push(tag);
-            }
-            result.metadata_extensions = SmkMetadataEditExtensions {
-                has_extensions: 1,
-                default_language,
-                names: SmkLocalizedTextSlice {
-                    ptr: result.localized_names.as_ptr(),
-                    len: result.localized_names.len(),
-                },
-                authors: SmkLocalizedTextSlice {
-                    ptr: result.localized_authors.as_ptr(),
-                    len: result.localized_authors.len(),
-                },
-                tags: SmkUtf8SliceSlice {
-                    ptr: result.metadata_tags.as_ptr(),
-                    len: result.metadata_tags.len(),
-                },
-            };
-        }
-        for diagnostic in &value.diagnostics {
-            let diagnostic = SmkMetadataDiagnostic {
-                code: result.push_string(Some(&diagnostic.code)),
-                field: result.push_string(Some(&diagnostic.field)),
-                language: result.push_string(diagnostic.language.as_deref()),
-                line: diagnostic.line.unwrap_or_default(),
-                has_line: bool_byte(diagnostic.line.is_some()),
-            };
-            result.metadata_diagnostics.push(diagnostic);
-        }
-        Ok(result)
-    }
-
-    fn from_edit_preview_result(value: &KitScriptMetadataEditPreviewResult) -> Self {
-        let capacity = edit_preview_result_string_bytes(value);
-        let mut result = Self::empty(capacity, 0);
-        result.edit_preview_result = result.edit_preview_result(value);
-        result
-    }
-
-    fn from_backup_record(value: &KitScriptMetaBackupRecord) -> Self {
-        let capacity = backup_record_string_bytes(value);
-        let mut result = Self::empty(capacity, 0);
-        result.has_backup_record = 1;
-        result.backup_record = result.backup_record(value);
-        result
-    }
-
-    fn from_backup_generations(values: &[KitScriptMetaBackupGeneration]) -> Self {
-        let capacity = values
-            .iter()
-            .map(backup_generation_string_bytes)
-            .fold(0usize, usize::saturating_add);
-        let mut result = Self::empty(capacity, values.len());
-        for generation in values {
-            let generation = result.backup_generation(generation);
-            result.backup_generations.push(generation);
-        }
-        result
-    }
-
-    fn file_write_result(
-        &mut self,
-        value: &KitScriptMetadataFileWriteResult,
-    ) -> SmkScriptMetadataFileWriteResult {
-        let backup = value
-            .backup
-            .as_ref()
-            .map(|record| self.backup_record(record))
-            .unwrap_or_default();
-        SmkScriptMetadataFileWriteResult {
-            file_path: self.push_path(&value.file_path),
-            operation: static_slice(script_meta_write_operation(value.operation)),
-            has_backup: bool_byte(value.backup.is_some()),
-            backup,
-        }
-    }
-
-    fn edit_read_result(
-        &mut self,
-        value: &KitScriptMetadataEditReadResult,
-    ) -> SmkScriptMetadataEditReadResult {
-        SmkScriptMetadataEditReadResult {
-            file_path: self.push_path(&value.file_path),
-            draft: self.script_metadata_draft(&value.draft),
-            comment_style: static_slice(script_meta_comment_style(value.comment_style)),
-            line_ending: self.push_string(Some(value.line_ending.as_str())),
-            has_existing_block: bool_byte(value.has_existing_block),
-            existing_block_text: self.push_string(value.existing_block_text.as_deref()),
-            source_fingerprint: self.push_string(Some(value.source_fingerprint.as_str())),
-        }
-    }
-
-    fn edit_preview_result(
-        &mut self,
-        value: &KitScriptMetadataEditPreviewResult,
-    ) -> SmkScriptMetadataEditPreviewResult {
-        SmkScriptMetadataEditPreviewResult {
-            file_path: self.push_path(&value.file_path),
-            preview_text: self.push_string(Some(value.preview_text.as_str())),
-            preview_byte_count: value.preview_byte_count,
-            file_size: value.file_size.unwrap_or_default(),
-            has_file_size: bool_byte(value.file_size.is_some()),
-            comment_style: value
-                .comment_style
-                .map(|style| static_slice(script_meta_comment_style(style)))
-                .unwrap_or_else(SmkUtf8Slice::empty),
-            line_ending: self.push_string(Some(value.line_ending.as_str())),
-            has_scriptmeta_marker_in_preview: bool_byte(value.has_scriptmeta_marker_in_preview),
-            is_truncated: bool_byte(value.is_truncated),
-            requires_full_read: bool_byte(value.requires_full_read),
-            file_state_fingerprint: self.push_string(Some(value.file_state_fingerprint.as_str())),
-        }
-    }
-
-    fn script_metadata_draft(&mut self, draft: &KitScriptMetadataDraft) -> SmkScriptMetadataDraft {
-        SmkScriptMetadataDraft {
-            script_id: self.push_string(Some(draft.script_id.as_str())),
-            version: self.push_string(draft.version.as_deref()),
-            description: self.push_string(draft.description.as_deref()),
-            target_app: self.push_string(draft.target_app.as_deref()),
-            min_target_version: self.push_string(draft.min_target_version.as_deref()),
-            meta_url: self.push_string(draft.meta_url.as_ref().map(Url::as_str)),
-            name: self.push_string(draft.name.as_deref()),
-            author: self.push_string(draft.author.as_deref()),
-            release_date: self.push_string(draft.release_date.as_deref()),
-            edit_password_sha256: self.push_string(draft.edit_password_sha256.as_deref()),
-        }
-    }
-
-    fn backup_record(&mut self, value: &KitScriptMetaBackupRecord) -> SmkScriptMetaBackupRecord {
-        SmkScriptMetaBackupRecord {
-            id: self.push_string(Some(value.id.as_str())),
-            created_at_millis: value.created_at_millis,
-            backup_file_name: self.push_string(Some(value.backup_file_name.as_str())),
-            backup_file_path: self.push_string(Some(&value.backup_file_path.to_string_lossy())),
-            file_size: value.file_size,
-            reason: static_slice(script_meta_backup_reason_string(value.reason)),
-        }
-    }
-
-    fn backup_generation(
-        &mut self,
-        value: &KitScriptMetaBackupGeneration,
-    ) -> SmkScriptMetaBackupGeneration {
-        SmkScriptMetaBackupGeneration {
-            id: self.push_string(Some(value.id.as_str())),
-            sequence_number: value.sequence_number,
-            created_at_millis: value.created_at_millis,
-            file_path: self.push_path(&value.file_path),
-            file_size: value.file_size,
-            reason: static_slice(script_meta_backup_reason_string(value.reason)),
-            is_current_file: bool_byte(value.is_current_file),
-        }
-    }
-
-    fn push_string(&mut self, value: Option<&str>) -> SmkUtf8Slice {
-        let Some(value) = value.filter(|value| !value.is_empty()) else {
-            return SmkUtf8Slice::empty();
-        };
-        push_stable_string(&mut self.string_storage, &mut self.string_overflow, value)
-    }
-
-    fn push_path(&mut self, path: &Path) -> SmkUtf8Slice {
-        let value = path.to_string_lossy();
-        self.push_string(Some(value.as_ref()))
     }
 }
 

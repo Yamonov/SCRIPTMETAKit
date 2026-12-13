@@ -12,7 +12,7 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) th
 @main
 struct SaveRegression {
     static func main() async throws {
-        let expectedVersion = CommandLine.arguments.dropFirst().first ?? "2.1.1"
+        let expectedVersion = CommandLine.arguments.dropFirst().first ?? "2.1.3"
         try require(ScriptMetaKitRuntime.packageVersion == expectedVersion, "Native package version mismatch")
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ScriptMetaKitSwiftABI-" + UUID().uuidString)

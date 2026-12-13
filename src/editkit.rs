@@ -1,3 +1,21 @@
+mod backups;
+mod replacement;
+#[cfg(all(test, not(windows)))]
+use replacement::TEST_DIRECTORY_SYNC_FAILURE;
+use replacement::{
+    TemporaryEditFile, commit_script, replacement_target_path, stage_bytes, write_bytes_file_atomic,
+};
+mod transaction;
+#[cfg(test)]
+use backups::{backup_file_directory, backup_index_path};
+pub use backups::{
+    clear_scriptmeta_backups, create_scriptmeta_backup,
+    reset_scriptmeta_backups_with_current_as_initial, restore_initial_scriptmeta_backup,
+    restore_scriptmeta_backup, scriptmeta_backup_generations,
+};
+use backups::{create_locked, remove_scriptmeta_backup_if_possible};
+use transaction::EditGuard;
+
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -286,6 +304,10 @@ struct ScriptMetaBackupIndexRecord {
     created_at_millis: u64,
     backup_file_name: String,
     file_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unverified: bool,
     reason: ScriptMetaBackupReason,
 }
 
@@ -298,6 +320,9 @@ pub struct ScriptMetaBackupGeneration {
     pub file_size: u64,
     pub reason: ScriptMetaBackupReason,
     pub is_current_file: bool,
+    /// Identity from the backup index, independent of presentation order.
+    #[serde(default)]
+    pub is_initial: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -335,7 +360,8 @@ struct LegacyScriptaBackupRecord {
     #[serde(rename = "fileSize")]
     file_size: u64,
     #[serde(rename = "sha256")]
-    _sha256: String,
+    #[serde(default)]
+    sha256: Option<String>,
     reason: String,
 }
 
@@ -709,6 +735,7 @@ pub fn write_script_metadata_to_file_if_unchanged(
     backup_options: Option<&ScriptMetaBackupOptions>,
     expected_source_fingerprint: Option<&str>,
 ) -> ScriptMetaKitResult<ScriptMetadataFileWriteResult> {
+    let _guard = EditGuard::acquire(path)?;
     ensure_script_file_writable(path)?;
     if compiled_osa::is_compiled_osa_path(path) {
         return write_script_metadata_to_compiled_osa_file(
@@ -720,55 +747,13 @@ pub fn write_script_metadata_to_file_if_unchanged(
         );
     }
 
-    let bytes = read_script_bytes_file(path)?;
-    let initial_fingerprint = file_content_fingerprint(&bytes);
-    ensure_expected_source_fingerprint(path, expected_source_fingerprint, &initial_fingerprint)?;
-    let decoded =
-        decode_script_text_with_encoding(&bytes).ok_or_else(|| ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: "script text encoding is not supported".to_string(),
-        })?;
-    let updated = write_script_metadata_to_text(&decoded.text, path, draft, mode)?;
-    let encoded = encode_script_text(&updated.text, decoded.encoding).ok_or_else(|| {
-        ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: "updated script text cannot be encoded with the original encoding".to_string(),
-        }
-    })?;
-    ensure_file_fingerprint(path, &initial_fingerprint)?;
-    let backup = match backup_options {
-        Some(options) => Some(create_scriptmeta_backup(
-            path,
-            options,
-            ScriptMetaBackupReason::BeforeSave,
-        )?),
-        None => None,
-    };
-
-    if let Err(error) = ensure_file_fingerprint(path, &initial_fingerprint) {
-        if let (Some(options), Some(record)) = (backup_options, backup.as_ref()) {
-            remove_scriptmeta_backup_if_possible(path, options, record);
-        }
-        return Err(error);
-    }
-
-    if let Err(error) = write_bytes_file_atomic(path, &encoded) {
-        if !error.is_committed()
-            && let (Some(options), Some(record)) = (backup_options, backup.as_ref())
-        {
-            remove_scriptmeta_backup_if_possible(path, options, record);
-        }
-        return Err(ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        });
-    }
-
-    Ok(ScriptMetadataFileWriteResult {
-        file_path: path.to_path_buf(),
-        operation: updated.operation,
-        backup,
-    })
+    write_script_metadata_to_text_file(
+        path,
+        draft,
+        mode,
+        backup_options,
+        expected_source_fingerprint,
+    )
 }
 
 fn write_script_metadata_to_compiled_osa_file(
@@ -804,85 +789,29 @@ fn write_script_metadata_to_compiled_osa_file(
     )?;
     let updated = write_script_metadata_to_text(&source.source, path, draft, mode)?;
     let temp_path = compiled_osa_temp_path(path)?;
-    let mut temp_guard = TemporaryEditFile::new(temp_path.clone());
+    let temp_guard = TemporaryEditFile::new(temp_path.clone());
     let language_hint = source
         .language_hint
         .or_else(|| compiled_osa::language_hint_from_source(&updated.text));
     if let Err(error) =
         compiled_osa::compile_osa_source_to_path(&updated.text, language_hint, &temp_path, None)
     {
-        let _ = fs::remove_file(&temp_path);
         return Err(ScriptMetaKitError::Io {
             path: path.to_path_buf(),
             message: error.message,
         });
     }
 
-    let result = write_compiled_osa_temp_result(
+    let backup = commit_script(
         path,
-        &temp_path,
-        updated.operation,
-        backup_options,
+        temp_guard,
         &initial_file_fingerprint,
-    );
-    if result.is_ok() {
-        temp_guard.disarm();
-    }
-    result
-}
-
-fn write_compiled_osa_temp_result(
-    path: &Path,
-    temp_path: &Path,
-    operation: ScriptMetaWriteOperation,
-    backup_options: Option<&ScriptMetaBackupOptions>,
-    initial_file_fingerprint: &str,
-) -> ScriptMetaKitResult<ScriptMetadataFileWriteResult> {
-    let destination = replacement_target_path(path).map_err(|error| ScriptMetaKitError::Io {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    if let Err(error) = copy_replacement_metadata(&destination, temp_path) {
-        let _ = fs::remove_file(temp_path);
-        return Err(ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        });
-    }
-    ensure_file_fingerprint(path, initial_file_fingerprint)?;
-    let backup = match backup_options {
-        Some(options) => Some(create_scriptmeta_backup(
-            path,
-            options,
-            ScriptMetaBackupReason::BeforeSave,
-        )?),
-        None => None,
-    };
-
-    if let Err(error) = ensure_file_fingerprint(path, initial_file_fingerprint) {
-        let _ = fs::remove_file(temp_path);
-        if let (Some(options), Some(record)) = (backup_options, backup.as_ref()) {
-            remove_scriptmeta_backup_if_possible(path, options, record);
-        }
-        return Err(error);
-    }
-
-    if let Err(error) = replace_file(temp_path, &destination) {
-        let _ = fs::remove_file(temp_path);
-        if !error.is_committed()
-            && let (Some(options), Some(record)) = (backup_options, backup.as_ref())
-        {
-            remove_scriptmeta_backup_if_possible(path, options, record);
-        }
-        return Err(ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        });
-    }
-
+        backup_options,
+        ScriptMetaBackupReason::BeforeSave,
+    )?;
     Ok(ScriptMetadataFileWriteResult {
         file_path: path.to_path_buf(),
-        operation,
+        operation: updated.operation,
         backup,
     })
 }
@@ -909,35 +838,14 @@ fn write_script_metadata_to_text_file(
             message: "updated script text cannot be encoded with the original encoding".to_string(),
         }
     })?;
-    ensure_file_fingerprint(path, &initial_fingerprint)?;
-    let backup = match backup_options {
-        Some(options) => Some(create_scriptmeta_backup(
-            path,
-            options,
-            ScriptMetaBackupReason::BeforeSave,
-        )?),
-        None => None,
-    };
-
-    if let Err(error) = ensure_file_fingerprint(path, &initial_fingerprint) {
-        if let (Some(options), Some(record)) = (backup_options, backup.as_ref()) {
-            remove_scriptmeta_backup_if_possible(path, options, record);
-        }
-        return Err(error);
-    }
-
-    if let Err(error) = write_bytes_file_atomic(path, &encoded) {
-        if !error.is_committed()
-            && let (Some(options), Some(record)) = (backup_options, backup.as_ref())
-        {
-            remove_scriptmeta_backup_if_possible(path, options, record);
-        }
-        return Err(ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        });
-    }
-
+    let staged = stage_bytes(path, &encoded)?;
+    let backup = commit_script(
+        path,
+        staged,
+        &initial_fingerprint,
+        backup_options,
+        ScriptMetaBackupReason::BeforeSave,
+    )?;
     Ok(ScriptMetadataFileWriteResult {
         file_path: path.to_path_buf(),
         operation: updated.operation,
@@ -1012,224 +920,6 @@ pub fn verify_edit_password_sha256(password: &str, stored_value: &str) -> bool {
 #[must_use]
 pub fn is_valid_edit_password_sha256(value: &str) -> bool {
     parsed_edit_password_sha256(value).is_some()
-}
-
-pub fn create_scriptmeta_backup(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-    reason: ScriptMetaBackupReason,
-) -> ScriptMetaKitResult<ScriptMetaBackupRecord> {
-    let backup_directory = backup_generations_directory(path, options);
-    let index_path = backup_index_path(path, options);
-    fs::create_dir_all(&backup_directory).map_err(|error| ScriptMetaKitError::Io {
-        path: backup_directory.clone(),
-        message: error.to_string(),
-    })?;
-
-    let mut index = load_backup_index(path, options)?;
-    let generation_id = format!("{}-{}", backup_timestamp_millis(), short_uuid());
-    let backup_file_name = backup_file_name(&generation_id, path);
-    let backup_path = backup_directory.join(&backup_file_name);
-
-    let file_size = fs::copy(path, &backup_path).map_err(|error| ScriptMetaKitError::Io {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    let record = ScriptMetaBackupIndexRecord {
-        id: generation_id,
-        created_at_millis: now_millis(),
-        backup_file_name,
-        file_size,
-        reason,
-    };
-
-    if index.first_generation_id.is_none() {
-        index.first_generation_id = Some(record.id.clone());
-    }
-    index.generations.push(record.clone());
-    if let Err(error) = write_backup_index(&index, &index_path) {
-        let _ = fs::remove_file(&backup_path);
-        return Err(error);
-    }
-
-    Ok(scriptmeta_backup_record_from_index(&record, backup_path))
-}
-
-pub fn scriptmeta_backup_generations(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-) -> ScriptMetaKitResult<Vec<ScriptMetaBackupGeneration>> {
-    let index = load_backup_index(path, options)?;
-    let backup_directory = backup_generations_directory(path, options);
-    let mut generations = Vec::with_capacity(index.generations.len() + 1);
-
-    for record in &index.generations {
-        let backup_path = backup_directory.join(&record.backup_file_name);
-        if !backup_path.exists() {
-            continue;
-        }
-        generations.push(ScriptMetaBackupGeneration {
-            id: record.id.clone(),
-            sequence_number: generations.len(),
-            created_at_millis: record.created_at_millis,
-            file_path: backup_path,
-            file_size: record.file_size,
-            reason: record.reason,
-            is_current_file: false,
-        });
-    }
-
-    if let Ok(file_size) = file_size(path) {
-        let current_modified_at = file_modified_millis(path);
-        // Listing backups should stay cheap: do not hash the current script just
-        // to decide whether to show a non-restorable "current file" row.
-        let should_add_current = generations.last().is_some_and(|generation| {
-            generation.file_size != file_size
-                || current_modified_at
-                    .is_some_and(|modified_at| modified_at > generation.created_at_millis)
-        });
-        if should_add_current {
-            generations.push(ScriptMetaBackupGeneration {
-                id: format!("current-{}", backup_file_id(path)),
-                sequence_number: generations.len(),
-                created_at_millis: current_modified_at.unwrap_or_else(now_millis),
-                file_path: path.to_path_buf(),
-                file_size,
-                reason: ScriptMetaBackupReason::BeforeSave,
-                is_current_file: true,
-            });
-        }
-    }
-
-    Ok(generations)
-}
-
-pub fn restore_scriptmeta_backup(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-    generation_id: &str,
-) -> ScriptMetaKitResult<ScriptMetaBackupRecord> {
-    let generations = scriptmeta_backup_generations(path, options)?;
-    let Some(generation) = generations
-        .iter()
-        .find(|generation| generation.id == generation_id)
-    else {
-        return Err(ScriptMetaKitError::InvalidConfig(format!(
-            "backup generation `{generation_id}` was not found"
-        )));
-    };
-    if generation.is_current_file {
-        return Err(ScriptMetaKitError::InvalidConfig(
-            "current file generation cannot be restored".to_string(),
-        ));
-    }
-
-    let before_restore =
-        create_scriptmeta_backup(path, options, ScriptMetaBackupReason::BeforeRestore)?;
-    let bytes = fs::read(&generation.file_path).map_err(|error| ScriptMetaKitError::Io {
-        path: generation.file_path.clone(),
-        message: error.to_string(),
-    })?;
-    write_bytes_file_atomic(path, &bytes).map_err(|error| ScriptMetaKitError::Io {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    clear_scriptmeta_backups_after_preserving(
-        path,
-        options,
-        generation_id,
-        Some(&before_restore.id),
-    )?;
-    Ok(before_restore)
-}
-
-pub fn clear_scriptmeta_backups(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-) -> ScriptMetaKitResult<()> {
-    let directory = backup_file_directory(path, options);
-    if !directory.exists() {
-        return Ok(());
-    }
-    fs::remove_dir_all(&directory).map_err(|error| ScriptMetaKitError::Io {
-        path: directory,
-        message: error.to_string(),
-    })
-}
-
-pub fn reset_scriptmeta_backups_with_current_as_initial(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-) -> ScriptMetaKitResult<ScriptMetaBackupRecord> {
-    let transaction_id = Uuid::new_v4();
-    let staged_root = options
-        .root_directory
-        .join(format!(".reset-{transaction_id}"));
-    let staged_options = ScriptMetaBackupOptions {
-        root_directory: staged_root.clone(),
-    };
-    let mut record =
-        match create_scriptmeta_backup(path, &staged_options, ScriptMetaBackupReason::ResetInitial)
-        {
-            Ok(record) => record,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staged_root);
-                return Err(error);
-            }
-        };
-
-    let target_directory = backup_file_directory(path, options);
-    let staged_directory = backup_file_directory(path, &staged_options);
-    let target_parent = target_directory.parent().unwrap_or(&options.root_directory);
-    if let Err(error) = fs::create_dir_all(target_parent) {
-        let _ = fs::remove_dir_all(&staged_root);
-        return Err(ScriptMetaKitError::Io {
-            path: target_parent.to_path_buf(),
-            message: error.to_string(),
-        });
-    }
-
-    let previous_directory = target_parent.join(format!(
-        ".{}.reset-previous-{transaction_id}",
-        target_directory
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default()
-    ));
-    let had_previous_directory = target_directory.exists();
-    if had_previous_directory && let Err(error) = fs::rename(&target_directory, &previous_directory)
-    {
-        let _ = fs::remove_dir_all(&staged_root);
-        return Err(ScriptMetaKitError::Io {
-            path: target_directory,
-            message: error.to_string(),
-        });
-    }
-
-    if let Err(error) = fs::rename(&staged_directory, &target_directory) {
-        let rollback_error = had_previous_directory
-            .then(|| fs::rename(&previous_directory, &target_directory).err())
-            .flatten();
-        let _ = fs::remove_dir_all(&staged_root);
-        let message = match rollback_error {
-            Some(rollback_error) => format!(
-                "{error}; restoring the previous backup history also failed: {rollback_error}"
-            ),
-            None => error.to_string(),
-        };
-        return Err(ScriptMetaKitError::Io {
-            path: target_directory,
-            message,
-        });
-    }
-
-    if had_previous_directory {
-        let _ = fs::remove_dir_all(previous_directory);
-    }
-    let _ = fs::remove_dir_all(staged_root);
-    record.backup_file_path =
-        backup_generations_directory(path, options).join(&record.backup_file_name);
-    Ok(record)
 }
 
 pub(crate) fn validate_script_metadata_draft(
@@ -1990,323 +1680,6 @@ fn detected_line_ending(text: &str) -> &str {
     }
 }
 
-fn load_backup_index(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-) -> ScriptMetaKitResult<ScriptMetaBackupIndex> {
-    let index_path = backup_index_path(path, options);
-    let file_id = backup_file_id(path);
-    let original_path = path.to_path_buf();
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "script".to_string());
-
-    if !index_path.exists() {
-        return Ok(ScriptMetaBackupIndex {
-            schema_version: BACKUP_SCHEMA_VERSION,
-            file_id,
-            original_path,
-            file_name,
-            first_generation_id: None,
-            generations: Vec::new(),
-        });
-    }
-
-    let data = fs::read(&index_path).map_err(|error| ScriptMetaKitError::Io {
-        path: index_path.clone(),
-        message: error.to_string(),
-    })?;
-    match serde_json::from_slice::<ScriptMetaBackupIndex>(&data) {
-        Ok(mut index) => {
-            if index.schema_version != BACKUP_SCHEMA_VERSION {
-                return Err(ScriptMetaKitError::Cache(format!(
-                    "unsupported backup schema {}",
-                    index.schema_version
-                )));
-            }
-            validate_backup_file_names(&index.generations)?;
-            index.file_id = file_id;
-            index.original_path = original_path;
-            index.file_name = file_name;
-            Ok(index)
-        }
-        Err(index_error) => {
-            if let Ok(legacy_index) = serde_json::from_slice::<LegacyScriptaBackupIndex>(&data) {
-                return legacy_scripta_backup_index(
-                    legacy_index,
-                    path,
-                    options,
-                    file_id,
-                    original_path,
-                    file_name,
-                );
-            }
-            Ok(fallback_backup_index_from_generations(
-                path,
-                options,
-                file_id,
-                original_path,
-                file_name,
-                Some(index_error.to_string()),
-            ))
-        }
-    }
-}
-
-fn write_backup_index(index: &ScriptMetaBackupIndex, index_path: &Path) -> ScriptMetaKitResult<()> {
-    let data = serde_json::to_vec_pretty(index)
-        .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-    write_bytes_file_atomic(index_path, &data).map_err(|error| ScriptMetaKitError::Io {
-        path: index_path.to_path_buf(),
-        message: error.to_string(),
-    })
-}
-
-fn legacy_scripta_backup_index(
-    legacy_index: LegacyScriptaBackupIndex,
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-    file_id: String,
-    original_path: PathBuf,
-    file_name: String,
-) -> ScriptMetaKitResult<ScriptMetaBackupIndex> {
-    if legacy_index.schema_version != BACKUP_SCHEMA_VERSION {
-        return Err(ScriptMetaKitError::Cache(format!(
-            "unsupported legacy backup schema {}",
-            legacy_index.schema_version
-        )));
-    }
-    for record in &legacy_index.generations {
-        validate_backup_file_name(&record.backup_file_name)?;
-    }
-
-    let backup_directory = backup_generations_directory(path, options);
-    let generations = legacy_index
-        .generations
-        .into_iter()
-        .filter_map(|record| {
-            let backup_path = backup_directory.join(&record.backup_file_name);
-            backup_path.exists().then(|| ScriptMetaBackupIndexRecord {
-                id: record.id,
-                created_at_millis: file_modified_millis(&backup_path).unwrap_or(0),
-                backup_file_name: record.backup_file_name,
-                file_size: record.file_size,
-                reason: legacy_scripta_backup_reason(&record.reason),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let first_generation_id = legacy_index
-        .first_generation_id
-        .filter(|id| generations.iter().any(|record| &record.id == id))
-        .or_else(|| generations.first().map(|record| record.id.clone()));
-
-    Ok(ScriptMetaBackupIndex {
-        schema_version: BACKUP_SCHEMA_VERSION,
-        file_id,
-        original_path,
-        file_name,
-        first_generation_id,
-        generations,
-    })
-}
-
-fn fallback_backup_index_from_generations(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-    file_id: String,
-    original_path: PathBuf,
-    file_name: String,
-    _decode_error: Option<String>,
-) -> ScriptMetaBackupIndex {
-    let backup_directory = backup_generations_directory(path, options);
-    let mut generation_paths = fs::read_dir(&backup_directory)
-        .ok()
-        .into_iter()
-        .flat_map(|entries| entries.filter_map(Result::ok))
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
-    generation_paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
-
-    let generations = generation_paths
-        .into_iter()
-        .filter_map(|generation_path| {
-            let metadata = fs::metadata(&generation_path).ok()?;
-            let backup_file_name = generation_path.file_name()?.to_string_lossy().into_owned();
-            Some(ScriptMetaBackupIndexRecord {
-                id: generation_path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| backup_file_name.clone()),
-                created_at_millis: file_modified_millis(&generation_path).unwrap_or(0),
-                backup_file_name,
-                file_size: metadata.len(),
-                reason: ScriptMetaBackupReason::BeforeSave,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    ScriptMetaBackupIndex {
-        schema_version: BACKUP_SCHEMA_VERSION,
-        file_id,
-        original_path,
-        file_name,
-        first_generation_id: generations.first().map(|record| record.id.clone()),
-        generations,
-    }
-}
-
-fn legacy_scripta_backup_reason(reason: &str) -> ScriptMetaBackupReason {
-    match reason {
-        "beforeRestore" => ScriptMetaBackupReason::BeforeRestore,
-        "resetInitial" => ScriptMetaBackupReason::ResetInitial,
-        _ => ScriptMetaBackupReason::BeforeSave,
-    }
-}
-
-fn validate_backup_file_names(records: &[ScriptMetaBackupIndexRecord]) -> ScriptMetaKitResult<()> {
-    for record in records {
-        validate_backup_file_name(&record.backup_file_name)?;
-    }
-    Ok(())
-}
-
-fn validate_backup_file_name(file_name: &str) -> ScriptMetaKitResult<()> {
-    let mut components = Path::new(file_name).components();
-    let is_single_file_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none();
-    if !is_single_file_name {
-        return Err(ScriptMetaKitError::Cache(format!(
-            "backup file name `{file_name}` must not contain a directory path"
-        )));
-    }
-    Ok(())
-}
-
-fn scriptmeta_backup_record_from_index(
-    record: &ScriptMetaBackupIndexRecord,
-    backup_file_path: PathBuf,
-) -> ScriptMetaBackupRecord {
-    ScriptMetaBackupRecord {
-        id: record.id.clone(),
-        created_at_millis: record.created_at_millis,
-        backup_file_name: record.backup_file_name.clone(),
-        backup_file_path,
-        file_size: record.file_size,
-        reason: record.reason,
-    }
-}
-
-fn clear_scriptmeta_backups_after_preserving(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-    generation_id: &str,
-    preserved_generation_id: Option<&str>,
-) -> ScriptMetaKitResult<()> {
-    let mut index = load_backup_index(path, options)?;
-    let Some(selected_index) = index
-        .generations
-        .iter()
-        .position(|record| record.id == generation_id)
-    else {
-        return Err(ScriptMetaKitError::InvalidConfig(format!(
-            "backup generation `{generation_id}` was not found"
-        )));
-    };
-    let removed_records = index.generations.split_off(selected_index + 1);
-    if removed_records.is_empty() {
-        return Ok(());
-    }
-    let backup_directory = backup_generations_directory(path, options);
-    let mut removed_paths = Vec::new();
-    let mut preserved_records = Vec::new();
-    for record in removed_records {
-        if preserved_generation_id.is_some_and(|id| id == record.id) {
-            preserved_records.push(record);
-        } else {
-            removed_paths.push(backup_directory.join(record.backup_file_name));
-        }
-    }
-    index.generations.extend(preserved_records);
-    write_backup_index(&index, &backup_index_path(path, options))?;
-    for backup_path in removed_paths {
-        if backup_path.exists() {
-            let _ = fs::remove_file(backup_path);
-        }
-    }
-    Ok(())
-}
-
-fn remove_scriptmeta_backup_if_possible(
-    path: &Path,
-    options: &ScriptMetaBackupOptions,
-    record: &ScriptMetaBackupRecord,
-) {
-    if record.backup_file_path.exists() {
-        let _ = fs::remove_file(&record.backup_file_path);
-    }
-    let Ok(mut index) = load_backup_index(path, options) else {
-        return;
-    };
-    index.generations.retain(|entry| entry.id != record.id);
-    if index
-        .first_generation_id
-        .as_ref()
-        .is_some_and(|id| id == &record.id)
-    {
-        index.first_generation_id = index.generations.first().map(|entry| entry.id.clone());
-    }
-    let _ = write_backup_index(&index, &backup_index_path(path, options));
-}
-
-fn backup_file_directory(path: &Path, options: &ScriptMetaBackupOptions) -> PathBuf {
-    options
-        .root_directory
-        .join("v1")
-        .join("files")
-        .join(backup_file_id(path))
-}
-
-fn backup_generations_directory(path: &Path, options: &ScriptMetaBackupOptions) -> PathBuf {
-    backup_file_directory(path, options).join("generations")
-}
-
-fn backup_index_path(path: &Path, options: &ScriptMetaBackupOptions) -> PathBuf {
-    backup_file_directory(path, options).join("index.json")
-}
-
-fn backup_file_id(path: &Path) -> String {
-    path_key(path.to_string_lossy().as_bytes())
-}
-
-fn backup_file_name(generation_id: &str, path: &Path) -> String {
-    match path.extension().and_then(|extension| extension.to_str()) {
-        Some(extension) if !extension.is_empty() => format!("{generation_id}.{extension}"),
-        _ => generation_id.to_string(),
-    }
-}
-
-fn file_size(path: &Path) -> ScriptMetaKitResult<u64> {
-    fs::metadata(path)
-        .map(|metadata| metadata.len())
-        .map_err(|error| ScriptMetaKitError::Io {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        })
-}
-
-fn file_modified_millis(path: &Path) -> Option<u64> {
-    fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
-}
-
 fn file_state_fingerprint(metadata: &fs::Metadata) -> String {
     let modified = metadata
         .modified()
@@ -2372,303 +1745,6 @@ fn compiled_osa_temp_path(path: &Path) -> ScriptMetaKitResult<PathBuf> {
             .unwrap_or_default(),
         Uuid::new_v4()
     )))
-}
-
-#[derive(Debug)]
-enum AtomicWriteError {
-    BeforeCommit(std::io::Error),
-    #[cfg(not(windows))]
-    DurabilityAfterCommit(std::io::Error),
-}
-
-impl AtomicWriteError {
-    fn is_committed(&self) -> bool {
-        #[cfg(not(windows))]
-        {
-            matches!(self, Self::DurabilityAfterCommit(_))
-        }
-        #[cfg(windows)]
-        {
-            false
-        }
-    }
-}
-
-impl std::fmt::Display for AtomicWriteError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BeforeCommit(error) => error.fmt(formatter),
-            #[cfg(not(windows))]
-            Self::DurabilityAfterCommit(error) => write!(
-                formatter,
-                "file replacement succeeded, but directory durability sync failed: {error}"
-            ),
-        }
-    }
-}
-
-impl From<std::io::Error> for AtomicWriteError {
-    fn from(error: std::io::Error) -> Self {
-        Self::BeforeCommit(error)
-    }
-}
-
-fn replacement_target_path(path: &Path) -> std::io::Result<Cow<'_, Path>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => fs::canonicalize(path).map(Cow::Owned),
-        Ok(_) => Ok(Cow::Borrowed(path)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Cow::Borrowed(path)),
-        Err(error) => Err(error),
-    }
-}
-
-fn write_bytes_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteError> {
-    let destination = replacement_target_path(path)?;
-    let path = destination.as_ref();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temp_path = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default(),
-        Uuid::new_v4()
-    ));
-    let mut temp_guard = TemporaryEditFile::new(temp_path.clone());
-    {
-        let mut file = fs::File::create(&temp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    if path.exists() {
-        copy_replacement_metadata(path, &temp_path)?;
-    }
-    replace_file(&temp_path, path)?;
-    temp_guard.disarm();
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn copy_replacement_metadata(source_path: &Path, target_path: &Path) -> std::io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-
-    let source = CString::new(source_path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "source path contains a null byte",
-        )
-    })?;
-    let target = CString::new(target_path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path contains a null byte",
-        )
-    })?;
-    // SAFETY: both paths are valid, null-terminated C strings that remain alive
-    // for the duration of copyfile. A null state is explicitly permitted.
-    let result = unsafe {
-        libc::copyfile(
-            source.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    fs::set_permissions(target_path, fs::metadata(source_path)?.permissions())
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn copy_replacement_metadata(source_path: &Path, target_path: &Path) -> std::io::Result<()> {
-    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{
-            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW},
-            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
-            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
-            UNPROTECTED_DACL_SECURITY_INFORMATION,
-        },
-        Storage::FileSystem::GetVolumeInformationByHandleW,
-        System::SystemServices::FILE_PERSISTENT_ACLS,
-    };
-
-    let source_file = fs::File::open(source_path)?;
-    fs::set_permissions(target_path, source_file.metadata()?.permissions())?;
-    let mut volume_flags = 0;
-    // SAFETY: source_file owns a live handle and volume_flags is writable.
-    if unsafe {
-        GetVolumeInformationByHandleW(
-            source_file.as_raw_handle(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut volume_flags,
-            std::ptr::null_mut(),
-            0,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    if volume_flags & FILE_PERSISTENT_ACLS == 0 {
-        return Ok(());
-    }
-
-    struct Descriptor(*mut std::ffi::c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: GetNamedSecurityInfoW allocates this descriptor with LocalAlloc.
-                unsafe { LocalFree(self.0) };
-            }
-        }
-    }
-    let source = source_path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let target = target_path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let mut descriptor = Descriptor(std::ptr::null_mut());
-    let mut dacl = std::ptr::null_mut();
-    // SAFETY: paths and outputs remain live. The descriptor guard owns the returned allocation.
-    let error = unsafe {
-        GetNamedSecurityInfoW(
-            source.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor.0,
-        )
-    };
-    if error != 0 {
-        return Err(std::io::Error::from_raw_os_error(error as i32));
-    }
-    let mut control = 0;
-    let mut revision = 0;
-    // SAFETY: descriptor is the live self-relative security descriptor returned by Windows.
-    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let protection = if control & SE_DACL_PROTECTED != 0 {
-        PROTECTED_DACL_SECURITY_INFORMATION
-    } else {
-        UNPROTECTED_DACL_SECURITY_INFORMATION
-    };
-    // SAFETY: dacl borrows descriptor, which outlives this synchronous call.
-    let error = unsafe {
-        SetNamedSecurityInfoW(
-            target.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | protection,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            dacl,
-            std::ptr::null_mut(),
-        )
-    };
-    if error != 0 {
-        return Err(std::io::Error::from_raw_os_error(error as i32));
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn copy_replacement_metadata(source_path: &Path, target_path: &Path) -> std::io::Result<()> {
-    fs::set_permissions(target_path, fs::metadata(source_path)?.permissions())
-}
-
-struct TemporaryEditFile {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TemporaryEditFile {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.cleanup = false;
-    }
-}
-
-impl Drop for TemporaryEditFile {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(temp_path: &Path, target_path: &Path) -> Result<(), AtomicWriteError> {
-    fs::rename(temp_path, target_path).map_err(AtomicWriteError::BeforeCommit)?;
-    #[cfg(test)]
-    if TEST_DIRECTORY_SYNC_FAILURE.with(|path| path.borrow().as_deref() == Some(target_path)) {
-        return Err(AtomicWriteError::DurabilityAfterCommit(
-            std::io::Error::other("injected directory sync failure"),
-        ));
-    }
-    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-    let sync_result = fs::File::open(parent).and_then(|directory| directory.sync_all());
-    sync_result.map_err(AtomicWriteError::DurabilityAfterCommit)
-}
-
-#[cfg(all(test, not(windows)))]
-thread_local! {
-    static TEST_DIRECTORY_SYNC_FAILURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn replace_file(temp_path: &Path, target_path: &Path) -> Result<(), AtomicWriteError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    let temp_path_wide = temp_path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let target_path_wide = target_path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    // SAFETY: the UTF-16 buffers are null-terminated and remain alive for the
-    // duration of the call. MoveFileExW does not retain the pointers.
-    let moved = unsafe {
-        MoveFileExW(
-            temp_path_wide.as_ptr(),
-            target_path_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        return Err(AtomicWriteError::BeforeCommit(
-            std::io::Error::last_os_error(),
-        ));
-    }
-    Ok(())
 }
 
 fn backup_timestamp_millis() -> u64 {

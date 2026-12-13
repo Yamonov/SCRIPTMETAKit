@@ -2,15 +2,18 @@
 #![allow(unsafe_code)] // Test fixtures use the native Shell link writer.
 
 use scriptmetakit::{
-    ExtensionPolicy, FileSystemEntry, PathKind, PathResolutionStatus, RefreshRequest, RootId,
-    RootRegistration, RootStatus, ScanMode, ScanRequest, ScannerOptions, ScriptMetaKitConfig,
-    ScriptMetaKitEngine, resolve_registered_path,
-    scanner::scan_file_list_root,
+    ExtensionPolicy, FileSystemEntry, PathKind, PathResolutionStatus, RootId, RootStatus,
+    ScannerOptions, resolve_registered_path, scanner::scan_file_list_root,
+};
+#[cfg(feature = "native-watch")]
+use scriptmetakit::{
+    RefreshRequest, RootRegistration, ScanMode, ScanRequest, ScriptMetaKitConfig,
+    ScriptMetaKitEngine,
     watcher::{NativeWatcher, WatchPolicy},
 };
+use std::{fs, path::Path};
+#[cfg(feature = "native-watch")]
 use std::{
-    fs,
-    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -26,6 +29,7 @@ fn find<'a>(entries: &'a [FileSystemEntry], display: &Path) -> Option<&'a FileSy
         }
     })
 }
+#[cfg(feature = "native-watch")]
 fn engine(root: &Path) -> ScriptMetaKitEngine {
     let mut config = ScriptMetaKitConfig::new("Tests", "WindowsReferences");
     config.watcher.watch_policy = WatchPolicy::AllRegistered;
@@ -38,6 +42,7 @@ fn engine(root: &Path) -> ScriptMetaKitEngine {
         .expect("scan");
     engine
 }
+#[cfg(feature = "native-watch")]
 fn process_change(engine: &mut ScriptMetaKitEngine, watcher: &NativeWatcher) {
     let start = Instant::now();
     loop {
@@ -163,6 +168,7 @@ fn legacy_scanner_options_resolve_windows_shortcuts_without_a_new_setting() {
     );
 }
 
+#[cfg(feature = "native-watch")]
 #[test]
 fn external_file_target_changes_are_delivered_through_the_native_watcher() {
     let temp = tempfile::tempdir().unwrap();
@@ -190,6 +196,7 @@ fn external_file_target_changes_are_delivered_through_the_native_watcher() {
     );
 }
 
+#[cfg(feature = "native-watch")]
 #[test]
 fn registered_folder_shortcut_watches_its_target_and_retargeting() {
     let temp = tempfile::tempdir().unwrap();
@@ -226,6 +233,7 @@ fn registered_folder_shortcut_watches_its_target_and_retargeting() {
     );
 }
 
+#[cfg(feature = "native-watch")]
 #[test]
 fn newly_added_broken_link_registers_a_watch_for_target_recovery() {
     let temp = tempfile::tempdir().unwrap();
@@ -259,6 +267,7 @@ fn newly_added_broken_link_registers_a_watch_for_target_recovery() {
     );
 }
 
+#[cfg(feature = "native-watch")]
 #[test]
 fn an_initially_missing_physical_watch_does_not_block_other_roots_and_recovers() {
     let temp = tempfile::tempdir().unwrap();

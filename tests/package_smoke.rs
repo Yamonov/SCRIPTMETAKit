@@ -6456,3 +6456,86 @@ fn spawn_counted_stalled_http() -> (
         server,
     )
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finder_alias_and_direct_path_share_update_work_but_keep_both_results() {
+    use scriptmetakit::{UpdateCheckProgressPhase as Phase, UpdateStatus};
+
+    let root = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let dist = tempfile::tempdir().unwrap();
+    let metadata = dist.path().join("SCRIPTMETA.txt");
+    let url = url::Url::from_file_path(&metadata).unwrap();
+    let direct = target.path().join("Sample.jsx");
+    std::fs::write(&direct, format!(
+        "/*\nSCRIPTMETA-BEGIN\nScript-ID=example.alias\nVersion=1.0\nMeta-URL={url}\nSCRIPTMETA-END\n*/\n"
+    )).unwrap();
+    let alias = root.path().join("LinkedScripts");
+    create_macos_alias(target.path(), &alias, true);
+    let mut engine = scriptmetakit::ScriptMetaKitEngine::new(Default::default()).unwrap();
+    engine.set_resolve_macos_alias(true);
+    let scan = engine
+        .scan_root_paths(
+            vec![root.path().to_owned(), target.path().to_owned()],
+            scriptmetakit::ScanMode::MetadataOnly,
+        )
+        .unwrap();
+    let catalog = scan.catalog_snapshot.unwrap();
+    assert_eq!(catalog.file_items.len(), 2);
+    assert_eq!(catalog.all_items.len(), 1);
+    assert_eq!(
+        catalog.file_items[0].identity_path,
+        catalog.file_items[1].identity_path
+    );
+    let paths = [direct, alias.join("Sample.jsx")];
+
+    for (grouped, expected) in [(false, 2), (true, 1)] {
+        engine.set_group_update_progress(grouped);
+        for (id, status) in [
+            ("example.other", UpdateStatus::Failed),
+            ("example.alias", UpdateStatus::UpdateAvailable),
+        ] {
+            std::fs::write(&metadata, format!("SCRIPTMETA-DIST-BEGIN\nScript-ID={id}\nLatest-Version=2.0\nSCRIPTMETA-DIST-END\n")).unwrap();
+            let mut progress = Vec::new();
+            let result = pollster::block_on(
+                engine.check_updates_for_items_with_progress(&catalog.file_items, |p| {
+                    progress.push(p)
+                }),
+            )
+            .unwrap();
+            let failed = status == UpdateStatus::Failed;
+            assert_eq!(result.operation.total_units, 2);
+            assert_eq!(result.operation.completed_units, 2);
+            assert_eq!(result.operation.failed_units, if failed { 2 } else { 0 });
+            for path in &paths {
+                let key = path.to_string_lossy();
+                assert_eq!(result.statuses_by_item_id[key.as_ref()], status);
+                assert!(result.resolutions_by_item_id.contains_key(key.as_ref()));
+                if failed {
+                    let failure = &result.failures_by_item_id[key.as_ref()];
+                    assert_eq!(failure.item_id, key);
+                    assert_eq!(&failure.file_path, path);
+                }
+            }
+            let phase = if failed {
+                Phase::FailedItem
+            } else {
+                Phase::FinishedItem
+            };
+            assert!(progress.iter().all(|p| p.total_items == expected));
+            assert_eq!(
+                progress
+                    .iter()
+                    .filter(|p| p.phase == Phase::Checking)
+                    .count(),
+                expected
+            );
+            assert_eq!(
+                progress.iter().filter(|p| p.phase == phase).count(),
+                expected
+            );
+            assert_eq!(progress.last().unwrap().completed_items, expected);
+        }
+    }
+}

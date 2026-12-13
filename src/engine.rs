@@ -10,10 +10,17 @@ use std::{
     time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod configuration;
+mod persistence;
+mod refresh;
+mod update_cache;
+mod updates;
+use refresh::DirtyRootState;
+use update_cache::{filter_update_result_to_items, forget_records, merge_update_check_result};
+#[cfg(test)]
+use updates::{update_retry_delay, update_work_groups};
 mod watch_control;
 pub use configuration::EngineConfigurationChange;
 
@@ -59,6 +66,7 @@ pub struct ScriptMetaKitEngine {
     config: ScriptMetaKitConfig,
     applied_config: ScriptMetaKitConfig,
     configuration_dirty: bool,
+    group_update_progress: bool,
     roots: Vec<RootRegistration>,
     root_groups: BTreeMap<String, BTreeMap<RootId, RootRegistration>>,
     visible_root_id: Option<RootId>,
@@ -153,6 +161,7 @@ impl ScriptMetaKitEngine {
             config: self.config.clone(),
             applied_config: self.applied_config.clone(),
             configuration_dirty: self.configuration_dirty,
+            group_update_progress: self.group_update_progress,
             roots: self.roots.clone(),
             root_groups: self.root_groups.clone(),
             visible_root_id: self.visible_root_id.clone(),
@@ -193,12 +202,6 @@ impl ScriptMetaKitEngine {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct DirtyRootState {
-    dirty_directories: BTreeSet<PathBuf>,
-    requires_full_rescan: bool,
-}
-
 #[derive(Clone)]
 struct FileListScanJob {
     index: usize,
@@ -229,6 +232,7 @@ impl ScriptMetaKitEngine {
             applied_config: config.clone(),
             config,
             configuration_dirty: false,
+            group_update_progress: false,
             roots: Vec::new(),
             root_groups: BTreeMap::new(),
             visible_root_id: None,
@@ -802,78 +806,15 @@ impl ScriptMetaKitEngine {
             .catalog_snapshot
             .as_ref()
             .map_or(&[][..], |snapshot| snapshot.file_items.as_slice());
-        let update_result =
-            self.check_updates_items(items, progress, UpdateCheckCacheMode::Replace)?;
-        Ok((scan_result, Some(update_result)))
-    }
-
-    #[must_use]
-    pub fn cached_scan_result(&mut self, request: ScanRequest) -> ScanResult {
-        self.expire_idle_memory_cache();
-        let selected_root_indices = self.selected_root_indices(&request.root_ids);
-        let root_ids: Vec<_> = selected_root_indices
-            .iter()
-            .map(|index| self.roots[*index].root_id.clone())
-            .collect();
-        let mut roots = self.snapshots_for_roots(&root_ids);
-        let file_list_snapshots = if request.mode.includes_file_list() {
-            self.file_list_snapshots_for_roots(&root_ids)
-        } else {
-            Vec::new()
+        // The scan already discarded changed and removed items from the cache.
+        // A partial batch must only replace results for the roots it checked.
+        let metadata_roots = self.metadata_root_count();
+        let cache_mode = match &scan_result.catalog_snapshot {
+            Some(catalog) if catalog.roots.len() == metadata_roots => UpdateCheckCacheMode::Replace,
+            _ => UpdateCheckCacheMode::Merge,
         };
-        let catalog_snapshot = request
-            .mode
-            .includes_metadata()
-            .then(|| self.catalog_snapshot.clone())
-            .flatten();
-        for root in &mut roots {
-            let purpose = self
-                .root_by_id(&root.root_id)
-                .map_or(RootPurpose::FileListAndMetadata, |root| root.purpose);
-            let expects_file_list =
-                request.mode.includes_file_list() && purpose.includes_file_list();
-            let expects_catalog = request.mode.includes_metadata() && purpose.includes_metadata();
-            let has_file_list = !expects_file_list
-                || file_list_snapshots
-                    .iter()
-                    .any(|snapshot| snapshot.root.root_id == root.root_id);
-            let has_catalog = !expects_catalog
-                || catalog_snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot
-                        .roots
-                        .iter()
-                        .any(|catalog_root| catalog_root.root_id == root.root_id)
-                });
-            if root.status == RootStatus::Ready && (!has_file_list || !has_catalog) {
-                root.status = RootStatus::NotLoaded;
-                root.is_dirty = true;
-                root.item_count = 0;
-                root.error = None;
-                root.state_revision = self.ensure_cache_unavailable_revision(&root.root_id);
-            }
-        }
-        self.touch_memory_cache_if_needed();
-        let operation = scan_operation_summary(&roots);
-        let file_issues =
-            collect_scan_file_issues(&roots, &file_list_snapshots, catalog_snapshot.as_deref());
-
-        ScanResult {
-            preferred_languages: self.config.parser.preferred_languages.clone(),
-            roots,
-            file_list_snapshots,
-            catalog_snapshot,
-            operation,
-            file_issues,
-            update_check_result: request
-                .mode
-                .includes_metadata()
-                .then(|| self.update_check_result.clone())
-                .flatten(),
-            change_summary: None,
-            watch_change_batch: None,
-            watch_reconciliation: false,
-            watch_covers_all_roots: false,
-        }
+        let update_result = self.check_updates_items(items, progress, cache_mode)?;
+        Ok((scan_result, Some(update_result)))
     }
 
     pub fn cancel_current_operation(&self) {
@@ -1164,25 +1105,19 @@ impl ScriptMetaKitEngine {
         }
         self.rebuild_known_path_index();
         self.enforce_memory_node_limit();
-        for root_id in &root_ids {
-            let completed = self
-                .root_snapshots
-                .get(root_id)
-                .is_some_and(|root| matches!(root.status, RootStatus::Ready | RootStatus::Missing));
-            if completed {
-                self.dirty_roots.remove(root_id);
-            } else if self.dirty_roots.contains_key(root_id)
-                && let Some(snapshot) = self.root_snapshots.get_mut(root_id)
-            {
-                snapshot.is_dirty = true;
-            }
-        }
+        self.finish_refresh(&selected_root_indices, request.mode);
         self.touch_memory_cache_if_needed();
 
-        let roots = self.snapshots_for_roots(&root_ids);
+        let roots = self.snapshots_for_roots(&root_ids, request.mode);
         let operation = scan_operation_summary(&roots);
         let file_issues =
             collect_scan_file_issues(&roots, &file_list_snapshots, catalog_snapshot.as_deref());
+        let update_check_result = if request.mode.includes_metadata() {
+            let partial = metadata_root_indices.len() < self.metadata_root_count();
+            self.updates_for_catalog(catalog_snapshot.as_deref(), partial)
+        } else {
+            None
+        };
         Ok(ScanResult {
             preferred_languages: self.config.parser.preferred_languages.clone(),
             roots,
@@ -1190,1101 +1125,12 @@ impl ScriptMetaKitEngine {
             catalog_snapshot,
             operation,
             file_issues,
-            update_check_result: request
-                .mode
-                .includes_metadata()
-                .then(|| self.update_check_result.clone())
-                .flatten(),
+            update_check_result,
             change_summary: saw_previous_file_list.then_some(change_summary),
             watch_change_batch: None,
             watch_reconciliation: false,
             watch_covers_all_roots: false,
         })
-    }
-
-    pub fn mark_changed_paths(
-        &mut self,
-        batch: RawChangeBatch,
-    ) -> ScriptMetaKitResult<Vec<ScriptMetaKitEvent>> {
-        self.mark_changed_paths_excluding(batch, &BTreeSet::new())
-    }
-
-    /// Native watcher reconciliation can omit sources already read since arming.
-    /// Real filesystem events must use `mark_changed_paths` without exclusions.
-    #[doc(hidden)]
-    pub fn mark_changed_paths_excluding(
-        &mut self,
-        batch: RawChangeBatch,
-        excluded: &BTreeSet<RootId>,
-    ) -> ScriptMetaKitResult<Vec<ScriptMetaKitEvent>> {
-        self.expire_idle_memory_cache();
-        let known_directory_paths = self.known_directory_paths();
-        let known_file_paths = self.known_file_paths();
-        let mut change_batch = route_change_batch(
-            self.roots.iter().filter(|root| {
-                !self.paused_watch_root_ids.contains(&root.root_id)
-                    && !excluded.contains(&root.root_id)
-            }),
-            batch,
-            ChangeRoutingOptions {
-                extensions: &self.config.supported_extensions,
-                skip_hidden_paths: self.config.scanner.skip_hidden,
-                skip_package_paths: self.config.scanner.skip_packages,
-                known_directory_paths,
-                known_file_paths,
-                resolved_targets_by_root: &self.resolved_watch_targets,
-                resolved_sources_by_root: &self.resolved_watch_sources,
-                scanner_options: &self.config.scanner,
-                overflow_policy: self.config.watcher.overflow_policy,
-                max_deferred_dirty_directories: self.config.cache.max_deferred_dirty_directories,
-            },
-        );
-        let visible_root_id = self.visible_root_id.as_ref();
-        change_batch.affected_roots.retain(|change| {
-            self.root_by_id(&change.root_id)
-                .is_some_and(|root| should_mark_dirty_for_file_event(root, visible_root_id))
-        });
-        if change_batch.affected_roots.is_empty() {
-            if !change_batch.events.is_empty()
-                || !change_batch.ignored_paths.is_empty()
-                || !change_batch.rename_candidates.is_empty()
-            {
-                return Ok(vec![ScriptMetaKitEvent::ChangeDetected {
-                    batch: change_batch,
-                }]);
-            }
-            return Ok(Vec::new());
-        }
-
-        let now = now_timestamp_millis();
-        let mut root_events = Vec::with_capacity(change_batch.affected_roots.len() + 1);
-
-        for change in &change_batch.affected_roots {
-            let root_path = self
-                .root_by_id(&change.root_id)
-                .map(|root| normalize_path(&root.path));
-            let dirty_state = self.dirty_roots.entry(change.root_id.clone()).or_default();
-            if change.requires_full_rescan {
-                dirty_state.requires_full_rescan = true;
-                dirty_state.dirty_directories.clear();
-            }
-            if dirty_state.requires_full_rescan {
-                if let Some(root_path) = root_path {
-                    dirty_state.dirty_directories.insert(root_path);
-                }
-            } else {
-                dirty_state.dirty_directories.extend(
-                    change
-                        .dirty_directories
-                        .iter()
-                        .map(|path| normalize_path(path)),
-                );
-            }
-            let revision = self.issue_revision();
-            if let Some(snapshot) = self.root_snapshots.get_mut(&change.root_id) {
-                snapshot.is_dirty = true;
-                snapshot.last_event_at = Some(now);
-                snapshot.status = if change.requires_full_rescan {
-                    RootStatus::Overflowed
-                } else {
-                    RootStatus::Dirty
-                };
-                snapshot.state_revision = revision;
-            }
-            root_events.push(ScriptMetaKitEvent::RootMarkedDirty {
-                root_id: change.root_id.clone(),
-            });
-        }
-
-        if change_batch.overflowed {
-            root_events.push(ScriptMetaKitEvent::WatchOverflowed {
-                affected_roots: change_batch
-                    .affected_roots
-                    .iter()
-                    .map(|change| change.root_id.clone())
-                    .collect(),
-            });
-        }
-
-        let mut events = Vec::with_capacity(root_events.len() + 1);
-        events.push(ScriptMetaKitEvent::ChangeDetected {
-            batch: change_batch,
-        });
-        events.extend(root_events);
-        Ok(events)
-    }
-
-    pub fn refresh_dirty_roots(
-        &mut self,
-        request: RefreshRequest,
-    ) -> ScriptMetaKitResult<ScanResult> {
-        self.expire_idle_memory_cache();
-        let _operation_scope = self.cancellation.begin_scope();
-        let dirty_scopes = self
-            .dirty_roots
-            .iter()
-            .filter(|(root_id, _)| !self.paused_watch_root_ids.contains(*root_id))
-            .map(|(root_id, state)| (root_id.clone(), state.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let dirty_root_ids = dirty_scopes.keys().cloned().collect::<Vec<_>>();
-        let all_root_ids: Vec<_> = self
-            .roots
-            .iter()
-            .filter(|root| !self.paused_watch_root_ids.contains(&root.root_id))
-            .map(|root| root.root_id.clone())
-            .collect();
-        if dirty_root_ids.is_empty() {
-            let roots = self.snapshots_for_roots(&all_root_ids);
-            let file_list_snapshots = self.file_list_snapshots_for_roots(&all_root_ids);
-            let catalog_snapshot = request
-                .mode
-                .includes_metadata()
-                .then(|| self.catalog_snapshot.clone())
-                .flatten();
-            let operation = scan_operation_summary(&roots);
-            let file_issues =
-                collect_scan_file_issues(&roots, &file_list_snapshots, catalog_snapshot.as_deref());
-            return Ok(ScanResult {
-                preferred_languages: self.config.parser.preferred_languages.clone(),
-                roots,
-                file_list_snapshots,
-                catalog_snapshot,
-                operation,
-                file_issues,
-                update_check_result: request
-                    .mode
-                    .includes_metadata()
-                    .then(|| self.update_check_result.clone())
-                    .flatten(),
-                change_summary: None,
-                watch_change_batch: None,
-                watch_reconciliation: false,
-                watch_covers_all_roots: false,
-            });
-        }
-
-        let partial_result = self.scan_roots_inner(
-            ScanRequest {
-                root_ids: dirty_root_ids,
-                mode: request.mode,
-            },
-            Some(&dirty_scopes),
-        )?;
-
-        let roots = self.snapshots_for_roots(&all_root_ids);
-        let file_list_snapshots = self.file_list_snapshots_for_roots(&all_root_ids);
-        let catalog_snapshot = request
-            .mode
-            .includes_metadata()
-            .then(|| self.catalog_snapshot.clone())
-            .flatten();
-        let operation = scan_operation_summary(&roots);
-        let file_issues =
-            collect_scan_file_issues(&roots, &file_list_snapshots, catalog_snapshot.as_deref());
-        Ok(ScanResult {
-            preferred_languages: self.config.parser.preferred_languages.clone(),
-            roots,
-            file_list_snapshots,
-            catalog_snapshot,
-            operation,
-            file_issues,
-            update_check_result: request
-                .mode
-                .includes_metadata()
-                .then(|| self.update_check_result.clone())
-                .flatten(),
-            change_summary: partial_result.change_summary,
-            watch_change_batch: None,
-            watch_reconciliation: false,
-            watch_covers_all_roots: false,
-        })
-    }
-
-    pub async fn check_updates(
-        &mut self,
-        request: UpdateCheckRequest,
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        let _operation_scope = self.cancellation.begin_scope();
-        self.check_updates_items(&request.items, None, UpdateCheckCacheMode::Replace)
-    }
-
-    pub async fn check_updates_with_progress(
-        &mut self,
-        request: UpdateCheckRequest,
-        mut progress: impl FnMut(UpdateCheckProgress),
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        let _operation_scope = self.cancellation.begin_scope();
-        self.check_updates_items(
-            &request.items,
-            Some(&mut progress),
-            UpdateCheckCacheMode::Replace,
-        )
-    }
-
-    pub async fn check_updates_for_items(
-        &mut self,
-        items: &[ScriptMetaItemRef],
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        let _operation_scope = self.cancellation.begin_scope();
-        self.check_updates_items(items, None, UpdateCheckCacheMode::Replace)
-    }
-
-    pub async fn check_updates_for_items_with_progress(
-        &mut self,
-        items: &[ScriptMetaItemRef],
-        mut progress: impl FnMut(UpdateCheckProgress),
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        let _operation_scope = self.cancellation.begin_scope();
-        self.check_updates_items(items, Some(&mut progress), UpdateCheckCacheMode::Replace)
-    }
-
-    pub async fn check_update_for_item(
-        &mut self,
-        item: ScriptMetaItemRef,
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        let _operation_scope = self.cancellation.begin_scope();
-        self.check_updates_items(&[item], None, UpdateCheckCacheMode::Merge)
-    }
-
-    pub async fn check_update_for_item_with_progress(
-        &mut self,
-        item: ScriptMetaItemRef,
-        mut progress: impl FnMut(UpdateCheckProgress),
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        let _operation_scope = self.cancellation.begin_scope();
-        self.check_updates_items(&[item], Some(&mut progress), UpdateCheckCacheMode::Merge)
-    }
-
-    fn check_updates_items(
-        &mut self,
-        items: &[ScriptMetaItemRef],
-        mut progress: Option<&mut dyn FnMut(UpdateCheckProgress)>,
-        cache_mode: UpdateCheckCacheMode,
-    ) -> ScriptMetaKitResult<Arc<UpdateCheckResult>> {
-        self.expire_idle_memory_cache();
-        if !self.config.update_check.enabled {
-            return Err(ScriptMetaKitError::InvalidConfig(
-                "update checking is disabled".to_string(),
-            ));
-        }
-        let checked_at = now_timestamp_millis();
-        let mut result = UpdateCheckResult {
-            checked_at,
-            operation: OperationSummary::default(),
-            resolutions_by_item_id: BTreeMap::new(),
-            failures_by_item_id: BTreeMap::new(),
-            errors_by_item_id: BTreeMap::new(),
-            statuses_by_item_id: BTreeMap::new(),
-        };
-        let total_items = items.len();
-
-        let retry_attempts = self.config.update_check.retry_attempts;
-        let retry_initial_delay_millis = self.config.update_check.retry_initial_delay_millis;
-        let retry_backoff_multiplier = self.config.update_check.retry_backoff_multiplier;
-        let max_retry_delay_millis = self.config.update_check.max_retry_delay_millis;
-        let retry_policy = UpdateRetryPolicy {
-            attempts: retry_attempts,
-            initial_delay_millis: retry_initial_delay_millis,
-            backoff_multiplier: retry_backoff_multiplier,
-            max_delay_millis: max_retry_delay_millis,
-        };
-        let update_resolver = UpdateResolver::new_with_cancellation_retry_and_http_cache(
-            DistributionResolverOptions {
-                request_timeout_millis: self
-                    .config
-                    .update_check
-                    .request_timeout_millis
-                    .or(self.config.update_check.resource_timeout_millis),
-                resource_timeout_millis: self.config.update_check.resource_timeout_millis,
-                // Parsed/source singleflight state is operation-local. HTTP
-                // validators and their bounded response bodies are supplied
-                // separately by the engine for conditional revalidation.
-                cache_enabled: true,
-                ..DistributionResolverOptions::default()
-            },
-            self.cancellation.clone(),
-            retry_attempts,
-            if self.memory_cache_enabled() && self.config.update_check.cache_network_responses {
-                self.http_validation_cache.clone()
-            } else {
-                HttpValidationCache::default()
-            },
-        )?;
-
-        emit_update_progress(
-            &mut progress,
-            0,
-            total_items,
-            None,
-            None,
-            UpdateCheckProgressPhase::Started,
-            || format!("Starting update check for {total_items} item(s)"),
-        );
-
-        let groups = update_work_groups(items);
-        let group_parallelism = self
-            .config
-            .update_check
-            .max_concurrent_meta_url_checks
-            .max(1)
-            .min(groups.len().max(1));
-        let mut completed_items = 0usize;
-
-        let next_group_index = AtomicUsize::new(0);
-        let (sender, receiver) = mpsc::channel();
-        thread::scope(|scope| {
-            for _ in 0..group_parallelism {
-                let next_group_index = &next_group_index;
-                let groups = &groups;
-                let sender = sender.clone();
-                let update_resolver = update_resolver.clone();
-                let cancellation = self.cancellation.clone();
-                scope.spawn(move || {
-                    loop {
-                        if cancellation.is_cancelled() {
-                            break;
-                        }
-                        let group_index = next_group_index.fetch_add(1, Ordering::Relaxed);
-                        let Some(group) = groups.get(group_index) else {
-                            break;
-                        };
-                        for &item_index in group {
-                            if cancellation.is_cancelled() {
-                                break;
-                            }
-                            let item = &items[item_index];
-                            let item_id = item.item_id();
-                            let script_id = item.script_id.clone();
-                            let _ = sender.send(UpdateWorkEvent::Checking {
-                                item_id: item_id.clone(),
-                                script_id: script_id.clone(),
-                            });
-                            let resolved_result = resolve_update_item_with_retry(
-                                &update_resolver,
-                                item,
-                                retry_policy,
-                                &cancellation,
-                                |error| {
-                                    let _ = sender.send(UpdateWorkEvent::Retrying {
-                                        item_id: item_id.clone(),
-                                        script_id: script_id.clone(),
-                                        error: error.to_string(),
-                                    });
-                                },
-                            );
-                            if cancellation.is_cancelled() {
-                                break;
-                            }
-                            let _ = sender.send(UpdateWorkEvent::Finished {
-                                item_index,
-                                item_id,
-                                script_id,
-                                resolved_result: Box::new(resolved_result),
-                            });
-                        }
-                    }
-                });
-            }
-            drop(sender);
-
-            for event in receiver {
-                match event {
-                    UpdateWorkEvent::Checking { item_id, script_id } => {
-                        emit_update_progress(
-                            &mut progress,
-                            completed_items,
-                            total_items,
-                            Some(item_id.as_str()),
-                            Some(script_id.as_str()),
-                            UpdateCheckProgressPhase::Checking,
-                            || format!("checking {script_id}"),
-                        );
-                    }
-                    UpdateWorkEvent::Retrying {
-                        item_id,
-                        script_id,
-                        error,
-                    } => {
-                        emit_update_progress(
-                            &mut progress,
-                            completed_items,
-                            total_items,
-                            Some(item_id.as_str()),
-                            Some(script_id.as_str()),
-                            UpdateCheckProgressPhase::Retrying,
-                            || format!("retrying {script_id} after failure: {error}"),
-                        );
-                    }
-                    UpdateWorkEvent::Finished {
-                        item_index,
-                        item_id,
-                        script_id,
-                        resolved_result,
-                    } => {
-                        let status = apply_update_item_result(
-                            &mut result,
-                            &items[item_index],
-                            item_id.clone(),
-                            checked_at,
-                            *resolved_result,
-                        );
-                        completed_items += 1;
-                        let failed = status == UpdateStatus::Failed;
-                        emit_update_progress(
-                            &mut progress,
-                            completed_items,
-                            total_items,
-                            Some(item_id.as_str()),
-                            Some(script_id.as_str()),
-                            if failed {
-                                UpdateCheckProgressPhase::FailedItem
-                            } else {
-                                UpdateCheckProgressPhase::FinishedItem
-                            },
-                            || {
-                                format!(
-                                    "{}/{} {} {}",
-                                    completed_items,
-                                    total_items,
-                                    if failed { "failed" } else { "finished" },
-                                    script_id
-                                )
-                            },
-                        );
-                    }
-                }
-            }
-        });
-
-        let was_cancelled = self.cancellation.is_cancelled();
-        if was_cancelled {
-            mark_unchecked_update_items_cancelled(&mut result, items, checked_at);
-            completed_items = result.statuses_by_item_id.len();
-        }
-        let failed_items = result
-            .statuses_by_item_id
-            .values()
-            .filter(|status| matches!(status, UpdateStatus::Failed | UpdateStatus::Cancelled))
-            .count();
-        result.operation = if was_cancelled {
-            OperationSummary::cancelled(total_items, completed_items, failed_items)
-        } else {
-            OperationSummary::finished(total_items, completed_items, failed_items)
-        };
-
-        emit_update_progress(
-            &mut progress,
-            completed_items,
-            total_items,
-            None,
-            None,
-            if was_cancelled {
-                UpdateCheckProgressPhase::Cancelled
-            } else {
-                UpdateCheckProgressPhase::Finished
-            },
-            || {
-                if was_cancelled {
-                    format!("Cancelled update check after {completed_items}/{total_items} item(s)")
-                } else {
-                    format!("Finished update check for {total_items} item(s)")
-                }
-            },
-        );
-
-        let result = Arc::new(result);
-        if self.memory_cache_enabled() {
-            self.store_update_check_result(items, Arc::clone(&result), cache_mode);
-            self.touch_memory_cache_if_needed();
-        }
-
-        Ok(result)
-    }
-
-    fn store_update_check_result(
-        &mut self,
-        checked_items: &[ScriptMetaItemRef],
-        result: Arc<UpdateCheckResult>,
-        cache_mode: UpdateCheckCacheMode,
-    ) {
-        match cache_mode {
-            UpdateCheckCacheMode::Replace => {
-                self.update_check_result = Some(result);
-            }
-            UpdateCheckCacheMode::Merge => {
-                let mut merged = self
-                    .update_check_result
-                    .take()
-                    .map(|result| {
-                        Arc::try_unwrap(result).unwrap_or_else(|shared| shared.as_ref().clone())
-                    })
-                    .unwrap_or_else(|| UpdateCheckResult {
-                        checked_at: result.checked_at,
-                        operation: OperationSummary::default(),
-                        resolutions_by_item_id: BTreeMap::new(),
-                        failures_by_item_id: BTreeMap::new(),
-                        errors_by_item_id: BTreeMap::new(),
-                        statuses_by_item_id: BTreeMap::new(),
-                    });
-                merged.checked_at = result.checked_at;
-                for item_id in checked_items.iter().map(|item| item.item_id()) {
-                    merged.resolutions_by_item_id.remove(&item_id);
-                    merged.failures_by_item_id.remove(&item_id);
-                    merged.errors_by_item_id.remove(&item_id);
-                    merged.statuses_by_item_id.remove(&item_id);
-                }
-                merged
-                    .resolutions_by_item_id
-                    .extend(result.resolutions_by_item_id.clone());
-                merged
-                    .failures_by_item_id
-                    .extend(result.failures_by_item_id.clone());
-                merged
-                    .errors_by_item_id
-                    .extend(result.errors_by_item_id.clone());
-                merged
-                    .statuses_by_item_id
-                    .extend(result.statuses_by_item_id.clone());
-                self.update_check_result = Some(Arc::new(merged));
-            }
-        }
-        self.catalog_persistence_is_current = false;
-    }
-
-    pub fn load_cache(
-        &mut self,
-        payload: CachePayload,
-    ) -> ScriptMetaKitResult<Vec<ScriptMetaKitEvent>> {
-        self.synchronize_configuration();
-        if !self.persistent_cache_enabled() {
-            return Err(ScriptMetaKitError::InvalidConfig(
-                "persistent cache is disabled".to_string(),
-            ));
-        }
-        if !self.memory_cache_enabled() {
-            return Err(ScriptMetaKitError::InvalidConfig(
-                "memory cache is disabled; persistent cache cannot be loaded".to_string(),
-            ));
-        }
-        let mut payload = payload.migrate()?;
-        payload.validate_for_config(&self.config)?;
-        payload.scope = canonical_cache_scope(payload.scope);
-        match payload.scope {
-            CacheScope::All => {
-                let all_data = decode_all_cache_data(payload.data)?;
-                if let Some(catalog) = all_data.catalog {
-                    self.load_catalog_cache_data(catalog)?;
-                }
-                self.load_file_list_cache_snapshots(all_data.file_list_snapshots)?;
-                Ok(vec![ScriptMetaKitEvent::CacheLoaded {
-                    scope: CacheScope::All,
-                }])
-            }
-            CacheScope::Catalog => {
-                self.load_catalog_cache_data(decode_catalog_cache_data(payload.data)?)?;
-                Ok(vec![ScriptMetaKitEvent::CacheLoaded {
-                    scope: CacheScope::Catalog,
-                }])
-            }
-            CacheScope::FileList | CacheScope::Root => {
-                let snapshots: BTreeMap<RootId, Arc<FileListSnapshot>> =
-                    serde_json::from_value(payload.data)
-                        .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-                self.load_file_list_cache_snapshots(snapshots)?;
-                Ok(vec![ScriptMetaKitEvent::CacheLoaded {
-                    scope: payload.scope,
-                }])
-            }
-        }
-    }
-
-    pub fn export_cache(&self, scope: CacheScope) -> ScriptMetaKitResult<CachePayload> {
-        if !self.persistent_cache_enabled() {
-            return Err(ScriptMetaKitError::InvalidConfig(
-                "persistent cache is disabled".to_string(),
-            ));
-        }
-        self.export_cache_merged(scope, None)
-    }
-
-    pub fn export_cache_merged(
-        &self,
-        scope: CacheScope,
-        existing: Option<CachePayload>,
-    ) -> ScriptMetaKitResult<CachePayload> {
-        if self.configuration_dirty && self.config != self.applied_config {
-            return Err(ScriptMetaKitError::InvalidConfig(
-                "apply_configuration before exporting after direct configuration changes".into(),
-            ));
-        }
-        if !self.persistent_cache_enabled() {
-            return Err(ScriptMetaKitError::InvalidConfig(
-                "persistent cache is disabled".into(),
-            ));
-        }
-        let scope = canonical_cache_scope(scope);
-        let existing = existing
-            .map(CachePayload::migrate)
-            .transpose()?
-            .map(|mut payload| {
-                payload.validate_for_config(&self.config)?;
-                payload.scope = canonical_cache_scope(payload.scope);
-                if payload.scope != scope {
-                    return Err(ScriptMetaKitError::Cache(
-                        "existing cache scope does not match requested scope".to_string(),
-                    ));
-                }
-                Ok(payload)
-            })
-            .transpose()?;
-        if existing.is_none() {
-            self.ensure_standalone_cache_export_is_complete(scope)?;
-        }
-        match scope {
-            CacheScope::All => {
-                let existing = existing
-                    .map(|payload| decode_all_cache_data(payload.data))
-                    .transpose()?;
-                let mut file_list_snapshots = self.merged_persistent_file_list_cache_snapshots(
-                    if self.invalidate_persistent_file_list_on_next_export {
-                        None
-                    } else {
-                        existing.as_ref().map(|data| &data.file_list_snapshots)
-                    },
-                );
-                let catalog = self.merged_catalog_cache_data(
-                    if self.invalidate_persistent_catalog_on_next_export {
-                        None
-                    } else {
-                        existing.and_then(|data| data.catalog)
-                    },
-                );
-                share_equal_metadata_in_file_lists(
-                    &mut file_list_snapshots,
-                    &catalog.catalog_snapshot.candidate_cache.records,
-                );
-                let data = serde_json::to_value(AllCacheDataRef {
-                    catalog: catalog.as_serializable(),
-                    file_list_snapshots: &file_list_snapshots,
-                })
-                .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-                Ok(CachePayload::new_for_config(
-                    CacheScope::All,
-                    data,
-                    &self.config,
-                ))
-            }
-            CacheScope::Catalog => {
-                let existing_catalog = if self.invalidate_persistent_catalog_on_next_export {
-                    None
-                } else {
-                    existing.map(|payload| payload.data)
-                }
-                .map(decode_catalog_cache_data)
-                .transpose()?;
-                let catalog = self.merged_catalog_cache_data(existing_catalog);
-                let data = serde_json::to_value(catalog.as_serializable())
-                    .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-                Ok(CachePayload::new_for_config(
-                    CacheScope::Catalog,
-                    data,
-                    &self.config,
-                ))
-            }
-            CacheScope::FileList | CacheScope::Root => {
-                let existing_snapshots = existing
-                    .map(|payload| {
-                        serde_json::from_value::<BTreeMap<RootId, Arc<FileListSnapshot>>>(
-                            payload.data,
-                        )
-                        .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))
-                    })
-                    .transpose()?;
-                let snapshots = self.merged_persistent_file_list_cache_snapshots(
-                    if self.invalidate_persistent_file_list_on_next_export {
-                        None
-                    } else {
-                        existing_snapshots.as_ref()
-                    },
-                );
-                let data = serde_json::to_value(&snapshots)
-                    .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-                Ok(CachePayload::new_for_config(scope, data, &self.config))
-            }
-        }
-    }
-
-    fn ensure_standalone_cache_export_is_complete(
-        &self,
-        scope: CacheScope,
-    ) -> ScriptMetaKitResult<()> {
-        if matches!(
-            scope,
-            CacheScope::All | CacheScope::FileList | CacheScope::Root
-        ) {
-            let available = self
-                .persistent_file_list_cache_snapshots()
-                .into_keys()
-                .collect::<BTreeSet<_>>();
-            let missing = self.evicted_file_list_roots.iter().any(|root_id| {
-                self.root_by_id(root_id)
-                    .is_some_and(root_allows_persistent_file_list_cache)
-                    && !available.contains(root_id)
-            });
-            if missing {
-                return Err(ScriptMetaKitError::Cache(
-                    "file-list memory is incomplete and no durable cache was supplied for merge"
-                        .to_string(),
-                ));
-            }
-        }
-        if matches!(scope, CacheScope::All | CacheScope::Catalog) {
-            let mut available = self
-                .catalog_snapshot
-                .iter()
-                .flat_map(|snapshot| snapshot.roots.iter().map(|root| root.root_id.clone()))
-                .collect::<BTreeSet<_>>();
-            available.extend(
-                self.pending_catalog_persistence
-                    .iter()
-                    .flat_map(|snapshot| snapshot.roots.iter().map(|root| root.root_id.clone())),
-            );
-            let missing = self.evicted_catalog_roots.iter().any(|root_id| {
-                self.root_by_id(root_id)
-                    .is_some_and(root_allows_persistent_catalog_cache)
-                    && !available.contains(root_id)
-            });
-            if missing {
-                return Err(ScriptMetaKitError::Cache(
-                    "catalog memory is incomplete and no durable cache was supplied for merge"
-                        .to_string(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn mark_cache_persisted(&mut self, scope: CacheScope) {
-        self.synchronize_configuration();
-        match scope {
-            CacheScope::All => {
-                self.mark_file_list_cache_persisted();
-                self.pending_file_list_persistence.clear();
-                self.pending_catalog_persistence = None;
-                self.pending_update_check_persistence = None;
-                self.catalog_persistence_is_current = true;
-                self.invalidate_persistent_file_list_on_next_export = false;
-                self.invalidate_persistent_catalog_on_next_export = false;
-            }
-            CacheScope::Catalog => {
-                self.pending_catalog_persistence = None;
-                self.pending_update_check_persistence = None;
-                self.catalog_persistence_is_current = true;
-                self.invalidate_persistent_catalog_on_next_export = false;
-            }
-            CacheScope::FileList | CacheScope::Root => {
-                self.mark_file_list_cache_persisted();
-                self.pending_file_list_persistence.clear();
-                self.invalidate_persistent_file_list_on_next_export = false;
-            }
-        }
-    }
-
-    fn mark_file_list_cache_persisted(&mut self) {
-        let revisions = self
-            .persistent_file_list_cache_snapshots()
-            .into_iter()
-            .filter_map(|(root_id, snapshot)| {
-                snapshot
-                    .content_revision
-                    .is_available()
-                    .then_some((root_id, snapshot.content_revision.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let allowed_root_ids = self
-            .roots
-            .iter()
-            .filter(|root| root_allows_persistent_file_list_cache(root))
-            .map(|root| root.root_id.clone())
-            .collect::<BTreeSet<_>>();
-        self.persisted_file_list_revisions
-            .retain(|root_id, _| allowed_root_ids.contains(root_id));
-        self.persisted_file_list_revisions.extend(revisions);
-    }
-
-    fn merged_persistent_file_list_cache_snapshots(
-        &self,
-        existing: Option<&BTreeMap<RootId, Arc<FileListSnapshot>>>,
-    ) -> BTreeMap<RootId, Arc<FileListSnapshot>> {
-        let mut snapshots = existing.cloned().unwrap_or_default();
-        snapshots.retain(|root_id, snapshot| {
-            self.root_by_id(root_id).is_some_and(|root| {
-                root_allows_persistent_file_list_cache(root)
-                    && normalize_path(&snapshot.root.path) == normalize_path(&root.path)
-            })
-        });
-        snapshots.extend(self.persistent_file_list_cache_snapshots());
-        snapshots
-    }
-
-    fn load_catalog_cache_data(&mut self, data: CatalogCacheData) -> ScriptMetaKitResult<()> {
-        if !data.catalog_snapshot.candidate_cache.is_current_schema() {
-            return Err(ScriptMetaKitError::CacheIncompatible(format!(
-                "unsupported candidate cache schema version {}",
-                data.catalog_snapshot.candidate_cache.schema_version
-            )));
-        }
-        let previous_catalog_snapshot = self.catalog_snapshot.clone();
-        let has_unpersisted_catalog_data = self.pending_catalog_persistence.is_some()
-            || (self.catalog_snapshot.is_some() && !self.catalog_persistence_is_current);
-        let CatalogCacheData {
-            mut catalog_snapshot,
-            update_check_result,
-        } = self.merged_catalog_cache_data(Some(data));
-        if !self.catalog_snapshot_matches_policy(&catalog_snapshot, root_allows_memory_cache) {
-            catalog_snapshot =
-                self.catalog_snapshot_for_policy(&catalog_snapshot, root_allows_memory_cache);
-        }
-        let unchanged_root_ids = catalog_snapshot
-            .roots
-            .iter()
-            .filter(|root| {
-                previous_catalog_snapshot.as_ref().is_some_and(|previous| {
-                    catalog_root_content_equal(previous, &catalog_snapshot, &root.root_id)
-                })
-            })
-            .map(|root| root.root_id.clone())
-            .collect::<BTreeSet<_>>();
-        for root in &mut catalog_snapshot.roots {
-            let root_id = root.root_id.clone();
-            let mut current_root = self
-                .root_snapshots
-                .get(&root_id)
-                .cloned()
-                .unwrap_or_else(|| RootSnapshot::new(root_id.clone(), root.path.clone()));
-            if !unchanged_root_ids.contains(&root_id) {
-                current_root.state_revision = self.issue_revision();
-            }
-            self.root_snapshots.insert(root_id, current_root.clone());
-            *root = current_root;
-        }
-        self.update_check_result = update_check_result
-            .as_ref()
-            .and_then(|result| filter_update_result_to_items(result, &catalog_snapshot.file_items));
-        self.catalog_snapshot = Some(Arc::new(catalog_snapshot));
-        self.catalog_persistence_is_current = !has_unpersisted_catalog_data;
-        let loaded_root_ids = self
-            .catalog_snapshot
-            .iter()
-            .flat_map(|snapshot| snapshot.roots.iter().map(|root| root.root_id.clone()))
-            .collect::<Vec<_>>();
-        if let Some(snapshot) = self.catalog_snapshot.as_ref() {
-            for root in &snapshot.roots {
-                self.evicted_catalog_roots.remove(&root.root_id);
-            }
-        }
-        for root_id in loaded_root_ids {
-            self.refresh_cache_unavailable_revision(&root_id);
-        }
-        self.reconcile_cached_metadata_sharing();
-        self.enforce_memory_node_limit();
-        self.rebuild_known_path_index();
-        self.touch_memory_cache_if_needed();
-        Ok(())
-    }
-
-    fn load_file_list_cache_snapshots(
-        &mut self,
-        snapshots: BTreeMap<RootId, Arc<FileListSnapshot>>,
-    ) -> ScriptMetaKitResult<()> {
-        for (root_id, snapshot) in snapshots {
-            let Some(root) = self.root_by_id(&root_id) else {
-                continue;
-            };
-            if !root_allows_persistent_file_list_cache(root)
-                || normalize_path(&snapshot.root.path) != normalize_path(&root.path)
-            {
-                continue;
-            }
-            if self.should_store_file_list_snapshot(&root_id) {
-                if self.pending_file_list_persistence.contains_key(&root_id)
-                    || self.file_list_snapshots.contains_key(&root_id)
-                {
-                    continue;
-                }
-                let mut snapshot = snapshot.as_ref().clone();
-                let mut current_root = self
-                    .root_snapshots
-                    .get(&root_id)
-                    .cloned()
-                    .unwrap_or_else(|| RootSnapshot::new(root_id.clone(), root.path.clone()));
-                current_root.state_revision = self.issue_revision();
-                snapshot.root = current_root.clone();
-                snapshot.content_revision = if snapshot.children.is_some() {
-                    self.issue_revision()
-                } else {
-                    SnapshotRevision::default()
-                };
-                let snapshot = Arc::new(snapshot);
-                self.root_snapshots.insert(root_id.clone(), current_root);
-                self.evicted_file_list_roots.remove(&root_id);
-                if snapshot.content_revision.is_available() {
-                    self.persisted_file_list_revisions
-                        .insert(root_id.clone(), snapshot.content_revision.clone());
-                }
-                self.file_list_snapshots.insert(root_id.clone(), snapshot);
-                self.refresh_cache_unavailable_revision(&root_id);
-            }
-        }
-        self.reconcile_cached_metadata_sharing();
-        let loaded_snapshots = self
-            .file_list_snapshots
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for snapshot in &loaded_snapshots {
-            self.replace_resolved_watch_paths(snapshot);
-        }
-        self.rebuild_known_path_index();
-        self.enforce_memory_node_limit();
-        self.touch_memory_cache_if_needed();
-        Ok(())
-    }
-
-    fn reconcile_cached_metadata_sharing(&mut self) {
-        if self.file_list_snapshots.is_empty() && self.pending_file_list_persistence.is_empty() {
-            return;
-        }
-        let Some(catalog) = self.catalog_snapshot.as_ref() else {
-            return;
-        };
-        let records = &catalog.candidate_cache.records;
-        let by_path = metadata_records_by_path(records);
-        share_equal_metadata_with_index(&mut self.file_list_snapshots, &by_path);
-        share_equal_metadata_with_index(&mut self.pending_file_list_persistence, &by_path);
-    }
-
-    fn merged_catalog_cache_data(&self, existing: Option<CatalogCacheData>) -> CatalogCacheData {
-        let allowed_roots = self
-            .roots
-            .iter()
-            .filter(|root| root_allows_persistent_catalog_cache(root))
-            .collect::<Vec<_>>();
-        let allowed_by_id = allowed_roots
-            .iter()
-            .map(|root| (root.root_id.clone(), *root))
-            .collect::<BTreeMap<_, _>>();
-        let mut roots_by_id = BTreeMap::<RootId, RootSnapshot>::new();
-        let mut records_by_root = BTreeMap::<RootId, Vec<CandidateRecord>>::new();
-        let mut source_revision = Uuid::new_v4();
-        let mut built_at = 0;
-        let mut merged_update_result: Option<UpdateCheckResult> = None;
-
-        let mut merge_source =
-            |snapshot: &ScriptMetaCatalogSnapshot, update_result: Option<&UpdateCheckResult>| {
-                source_revision = snapshot.source_revision;
-                built_at = built_at.max(snapshot.candidate_cache.built_at);
-                let source_root_ids = snapshot
-                    .roots
-                    .iter()
-                    .filter_map(|root| {
-                        allowed_by_id.get(&root.root_id).and_then(|registration| {
-                            (normalize_path(&root.path) == normalize_path(&registration.path))
-                                .then_some(root.root_id.clone())
-                        })
-                    })
-                    .collect::<BTreeSet<_>>();
-                for root in &snapshot.roots {
-                    if source_root_ids.contains(&root.root_id) {
-                        roots_by_id.insert(root.root_id.clone(), root.clone());
-                        records_by_root.remove(&root.root_id);
-                    }
-                }
-                for record in &snapshot.candidate_cache.records {
-                    if source_root_ids.contains(&record.root_id) {
-                        records_by_root
-                            .entry(record.root_id.clone())
-                            .or_default()
-                            .push(record.clone());
-                    }
-                }
-                if let Some(update_result) = update_result {
-                    merge_update_check_result(&mut merged_update_result, update_result);
-                }
-            };
-
-        if let Some(existing) = existing.as_ref() {
-            merge_source(
-                &existing.catalog_snapshot,
-                existing.update_check_result.as_deref(),
-            );
-        }
-        if let Some(current) = self.catalog_snapshot.as_ref() {
-            merge_source(current, self.update_check_result.as_deref());
-        }
-        if let Some(pending) = self.pending_catalog_persistence.as_ref() {
-            merge_source(pending, self.pending_update_check_persistence.as_deref());
-        }
-
-        let roots = allowed_roots
-            .iter()
-            .filter_map(|root| roots_by_id.remove(&root.root_id))
-            .collect::<Vec<_>>();
-        let mut records = records_by_root.into_values().flatten().collect::<Vec<_>>();
-        records.sort_by(|lhs, rhs| lhs.identity_path.cmp(&rhs.identity_path));
-        let candidate_cache = CandidateCache {
-            schema_version: CandidateCache::CURRENT_SCHEMA_VERSION,
-            built_at: if built_at == 0 {
-                now_timestamp_millis()
-            } else {
-                built_at
-            },
-            registered_roots: registered_root_signatures(&allowed_roots),
-            records,
-        };
-        let file_items = file_items_from_cache(&candidate_cache);
-        let all_items = deduplicated_items(&file_items);
-        let catalog_snapshot = ScriptMetaCatalogSnapshot {
-            source_revision,
-            roots,
-            all_items,
-            file_items,
-            candidate_cache,
-        };
-        let update_check_result = merged_update_result
-            .as_ref()
-            .and_then(|result| filter_update_result_to_items(result, &catalog_snapshot.file_items));
-        CatalogCacheData {
-            catalog_snapshot,
-            update_check_result,
-        }
-    }
-
-    fn persistent_file_list_cache_snapshots(&self) -> BTreeMap<RootId, Arc<FileListSnapshot>> {
-        let mut snapshots = self
-            .file_list_snapshots
-            .iter()
-            .filter(|(root_id, snapshot)| {
-                snapshot.children.is_some()
-                    && self.root_by_id(root_id).is_some_and(|root| {
-                        root_allows_persistent_file_list_cache(root)
-                            && normalize_path(&snapshot.root.path) == normalize_path(&root.path)
-                    })
-            })
-            .map(|(root_id, snapshot)| (root_id.clone(), Arc::clone(snapshot)))
-            .collect::<BTreeMap<_, _>>();
-        snapshots.extend(
-            self.pending_file_list_persistence
-                .iter()
-                .filter(|(root_id, snapshot)| {
-                    snapshot.children.is_some()
-                        && self
-                            .root_by_id(root_id)
-                            .is_some_and(root_allows_persistent_file_list_cache)
-                })
-                .map(|(root_id, snapshot)| (root_id.clone(), Arc::clone(snapshot))),
-        );
-        snapshots
     }
 
     pub fn invalidate_cache(
@@ -2530,13 +1376,6 @@ impl ScriptMetaKitEngine {
         } else {
             self.ensure_cache_unavailable_revision(root_id);
         }
-    }
-
-    fn snapshots_for_roots(&self, root_ids: &[RootId]) -> Vec<RootSnapshot> {
-        root_ids
-            .iter()
-            .filter_map(|root_id| self.root_snapshots.get(root_id).cloned())
-            .collect()
     }
 
     fn file_list_snapshots_for_roots(&self, root_ids: &[RootId]) -> Vec<Arc<FileListSnapshot>> {
@@ -3052,9 +1891,7 @@ impl ScriptMetaKitEngine {
             self.update_check_result = update_check_result;
         }
         self.dirty_roots
-            .entry(root_id.clone())
-            .or_default()
-            .requires_full_rescan = true;
+            .insert(root_id.clone(), DirtyRootState::full());
         self.rebuild_known_path_index();
     }
 
@@ -3156,63 +1993,6 @@ impl ScriptMetaKitEngine {
         } else {
             self.last_memory_cache_accessed_at = None;
         }
-    }
-
-    fn preserved_update_result(
-        &self,
-        previous: Option<&ScriptMetaCatalogSnapshot>,
-        previous_result: Option<&UpdateCheckResult>,
-        current_items: &[ScriptMetaItemRef],
-    ) -> Option<Arc<UpdateCheckResult>> {
-        if !self.memory_cache_enabled() || !self.config.cache.preserve_update_results {
-            return None;
-        }
-        let previous = previous?;
-        let previous_result = previous_result?;
-        let previous_items_by_id: BTreeMap<_, _> = previous
-            .file_items
-            .iter()
-            .map(|item| (item.item_id(), item))
-            .collect();
-        let preserved_item_ids: BTreeSet<_> = current_items
-            .iter()
-            .filter_map(|item| {
-                let item_id = item.item_id();
-                previous_items_by_id
-                    .get(&item_id)
-                    .is_some_and(|previous_item| *previous_item == item)
-                    .then_some(item_id)
-            })
-            .collect();
-
-        Some(Arc::new(UpdateCheckResult {
-            checked_at: previous_result.checked_at,
-            operation: previous_result.operation.clone(),
-            resolutions_by_item_id: previous_result
-                .resolutions_by_item_id
-                .iter()
-                .filter(|(item_id, _)| preserved_item_ids.contains(*item_id))
-                .map(|(item_id, resolution)| (item_id.clone(), resolution.clone()))
-                .collect(),
-            failures_by_item_id: previous_result
-                .failures_by_item_id
-                .iter()
-                .filter(|(item_id, _)| preserved_item_ids.contains(*item_id))
-                .map(|(item_id, failure)| (item_id.clone(), failure.clone()))
-                .collect(),
-            errors_by_item_id: previous_result
-                .errors_by_item_id
-                .iter()
-                .filter(|(item_id, _)| preserved_item_ids.contains(*item_id))
-                .map(|(item_id, error)| (item_id.clone(), error.clone()))
-                .collect(),
-            statuses_by_item_id: previous_result
-                .statuses_by_item_id
-                .iter()
-                .filter(|(item_id, _)| preserved_item_ids.contains(*item_id))
-                .map(|(item_id, status)| (item_id.clone(), *status))
-                .collect(),
-        }))
     }
 }
 
@@ -3493,70 +2273,6 @@ fn should_mark_dirty_for_file_event(
     }
 }
 
-fn filter_update_result_to_items(
-    result: &UpdateCheckResult,
-    items: &[ScriptMetaItemRef],
-) -> Option<Arc<UpdateCheckResult>> {
-    let item_ids = items
-        .iter()
-        .map(|item| item.item_id())
-        .collect::<BTreeSet<_>>();
-    let result = UpdateCheckResult {
-        checked_at: result.checked_at,
-        operation: result.operation.clone(),
-        resolutions_by_item_id: result
-            .resolutions_by_item_id
-            .iter()
-            .filter(|(item_id, _)| item_ids.contains(*item_id))
-            .map(|(item_id, resolution)| (item_id.clone(), resolution.clone()))
-            .collect(),
-        failures_by_item_id: result
-            .failures_by_item_id
-            .iter()
-            .filter(|(item_id, _)| item_ids.contains(*item_id))
-            .map(|(item_id, failure)| (item_id.clone(), failure.clone()))
-            .collect(),
-        errors_by_item_id: result
-            .errors_by_item_id
-            .iter()
-            .filter(|(item_id, _)| item_ids.contains(*item_id))
-            .map(|(item_id, error)| (item_id.clone(), error.clone()))
-            .collect(),
-        statuses_by_item_id: result
-            .statuses_by_item_id
-            .iter()
-            .filter(|(item_id, _)| item_ids.contains(*item_id))
-            .map(|(item_id, status)| (item_id.clone(), *status))
-            .collect(),
-    };
-    (!result.statuses_by_item_id.is_empty()
-        || !result.resolutions_by_item_id.is_empty()
-        || !result.failures_by_item_id.is_empty()
-        || !result.errors_by_item_id.is_empty())
-    .then(|| Arc::new(result))
-}
-
-fn merge_update_check_result(target: &mut Option<UpdateCheckResult>, source: &UpdateCheckResult) {
-    let Some(target) = target.as_mut() else {
-        *target = Some(source.clone());
-        return;
-    };
-    target.checked_at = target.checked_at.max(source.checked_at);
-    target.operation = source.operation.clone();
-    target
-        .resolutions_by_item_id
-        .extend(source.resolutions_by_item_id.clone());
-    target
-        .failures_by_item_id
-        .extend(source.failures_by_item_id.clone());
-    target
-        .errors_by_item_id
-        .extend(source.errors_by_item_id.clone());
-    target
-        .statuses_by_item_id
-        .extend(source.statuses_by_item_id.clone());
-}
-
 fn scan_file_list_job(
     job: FileListScanJob,
     scanner_options: &crate::scanner::ScannerOptions,
@@ -3751,358 +2467,6 @@ fn root_status_issue_code(status: RootStatus) -> &'static str {
         RootStatus::NotLoaded | RootStatus::Ready | RootStatus::Dirty | RootStatus::Loading => {
             "none"
         }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CatalogCacheData {
-    catalog_snapshot: ScriptMetaCatalogSnapshot,
-    update_check_result: Option<Arc<UpdateCheckResult>>,
-}
-
-impl CatalogCacheData {
-    fn as_serializable(&self) -> CatalogCacheDataRef<'_> {
-        CatalogCacheDataRef {
-            catalog_snapshot: CatalogCacheSnapshotRef {
-                source_revision: self.catalog_snapshot.source_revision,
-                roots: &self.catalog_snapshot.roots,
-                candidate_cache: &self.catalog_snapshot.candidate_cache,
-            },
-            update_check_result: self.update_check_result.as_deref(),
-        }
-    }
-}
-
-// The candidate records are authoritative. Derived item lists are rebuilt after
-// loading instead of serializing the same metadata three times in the catalog.
-#[derive(Debug, Serialize)]
-struct CatalogCacheSnapshotRef<'a> {
-    source_revision: Uuid,
-    roots: &'a [RootSnapshot],
-    candidate_cache: &'a CandidateCache,
-}
-
-#[derive(Debug, Deserialize)]
-struct CatalogCacheSnapshotData {
-    source_revision: Uuid,
-    roots: Vec<RootSnapshot>,
-    candidate_cache: CandidateCache,
-}
-
-#[derive(Debug, Serialize)]
-struct CatalogCacheDataRef<'a> {
-    catalog_snapshot: CatalogCacheSnapshotRef<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    update_check_result: Option<&'a UpdateCheckResult>,
-}
-
-#[derive(Debug)]
-struct AllCacheData {
-    catalog: Option<CatalogCacheData>,
-    file_list_snapshots: BTreeMap<RootId, Arc<FileListSnapshot>>,
-}
-
-#[derive(Debug, Serialize)]
-struct AllCacheDataRef<'a> {
-    catalog: CatalogCacheDataRef<'a>,
-    file_list_snapshots: &'a BTreeMap<RootId, Arc<FileListSnapshot>>,
-}
-
-fn decode_all_cache_data(mut data: serde_json::Value) -> ScriptMetaKitResult<AllCacheData> {
-    if data.get("catalog").is_some() || data.get("file_list_snapshots").is_some() {
-        let fields = data
-            .as_object_mut()
-            .ok_or_else(|| ScriptMetaKitError::Cache("cache data is not an object".into()))?;
-        let catalog = fields
-            .remove("catalog")
-            .filter(|value| !value.is_null())
-            .map(decode_catalog_cache_data)
-            .transpose()?;
-        let file_list_snapshots = fields
-            .remove("file_list_snapshots")
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?
-            .unwrap_or_default();
-        return Ok(AllCacheData {
-            catalog,
-            file_list_snapshots,
-        });
-    }
-    Ok(AllCacheData {
-        catalog: Some(decode_catalog_cache_data(data)?),
-        file_list_snapshots: BTreeMap::new(),
-    })
-}
-
-fn decode_catalog_cache_data(mut data: serde_json::Value) -> ScriptMetaKitResult<CatalogCacheData> {
-    let fields = data
-        .as_object_mut()
-        .ok_or_else(|| ScriptMetaKitError::Cache("catalog data is not an object".into()))?;
-    let update_check_result = fields
-        .remove("update_check_result")
-        .filter(|value| !value.is_null())
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-    let mut snapshot = fields.remove("catalog_snapshot").unwrap_or(data);
-    if let Some(fields) = snapshot.as_object_mut() {
-        // Older schemas included these derived lists. Drop them before decoding
-        // candidate records so their strings never become duplicate Arc values.
-        fields.remove("all_items");
-        fields.remove("file_items");
-    }
-    let CatalogCacheSnapshotData {
-        source_revision,
-        roots,
-        candidate_cache,
-    } = serde_json::from_value(snapshot)
-        .map_err(|error| ScriptMetaKitError::Cache(error.to_string()))?;
-    Ok(CatalogCacheData {
-        catalog_snapshot: ScriptMetaCatalogSnapshot {
-            source_revision,
-            roots,
-            candidate_cache,
-            all_items: Vec::new(),
-            file_items: Vec::new(),
-        },
-        update_check_result,
-    })
-}
-
-fn emit_update_progress(
-    progress: &mut Option<&mut dyn FnMut(UpdateCheckProgress)>,
-    completed_items: usize,
-    total_items: usize,
-    item_id: Option<&str>,
-    script_id: Option<&str>,
-    phase: UpdateCheckProgressPhase,
-    message: impl FnOnce() -> String,
-) {
-    let Some(progress) = progress.as_deref_mut() else {
-        return;
-    };
-    progress(UpdateCheckProgress {
-        completed_items,
-        total_items,
-        item_id: item_id.map(str::to_owned),
-        script_id: script_id.map(str::to_owned),
-        phase,
-        message: message(),
-    });
-}
-
-enum UpdateWorkEvent {
-    Checking {
-        item_id: String,
-        script_id: String,
-    },
-    Retrying {
-        item_id: String,
-        script_id: String,
-        error: String,
-    },
-    Finished {
-        item_index: usize,
-        item_id: String,
-        script_id: String,
-        resolved_result: Box<ScriptMetaKitResult<ResolvedItemUpdate>>,
-    },
-}
-
-fn update_work_groups(items: &[ScriptMetaItemRef]) -> Vec<Vec<usize>> {
-    let mut groups = Vec::<Vec<usize>>::new();
-    let mut meta_url_group_indices = BTreeMap::<String, usize>::new();
-
-    for (index, item) in items.iter().enumerate() {
-        if item.is_update_checkable()
-            && let Some(meta_url) = item.meta_url.as_ref()
-        {
-            let key = meta_url.as_str().to_string();
-            if let Some(group_index) = meta_url_group_indices.get(&key) {
-                groups[*group_index].push(index);
-            } else {
-                let group_index = groups.len();
-                meta_url_group_indices.insert(key, group_index);
-                groups.push(vec![index]);
-            }
-        } else {
-            groups.push(vec![index]);
-        }
-    }
-
-    groups
-}
-
-fn resolve_update_item_with_retry(
-    update_resolver: &UpdateResolver,
-    item: &ScriptMetaItem,
-    policy: UpdateRetryPolicy,
-    cancellation: &OperationCancellation,
-    mut retry: impl FnMut(&ScriptMetaKitError),
-) -> ScriptMetaKitResult<ResolvedItemUpdate> {
-    let mut attempt = 0usize;
-    loop {
-        if cancellation.is_cancelled() {
-            return Err(ScriptMetaKitError::Timeout(
-                "update resolution was cancelled".to_string(),
-            ));
-        }
-        if let Some(meta_url) = item.meta_url.as_ref()
-            && let Some(error) = update_resolver.terminal_source_failure(meta_url)?
-        {
-            return Err(error.as_ref().clone());
-        }
-        match update_resolver.resolve_item(item) {
-            Ok(resolved) => return Ok(resolved),
-            Err(error) => {
-                if attempt >= policy.attempts
-                    || cancellation.is_cancelled()
-                    || !is_retryable_update_error(&error)
-                    || update_resolver.is_terminal_source_failure(&error)?
-                {
-                    return Err(error);
-                }
-                retry(&error);
-                let delay = update_retry_delay(
-                    policy.initial_delay_millis,
-                    policy.backoff_multiplier,
-                    attempt,
-                );
-                let server_delay = retry_after_hint_millis(&error)
-                    .map(Duration::from_millis)
-                    .unwrap_or_default();
-                let delay = delay.max(server_delay);
-                if delay > Duration::from_millis(policy.max_delay_millis) {
-                    return Err(error);
-                }
-                attempt += 1;
-                if cancellation.wait_for_cancellation(delay) {
-                    return Err(ScriptMetaKitError::Timeout(
-                        "update resolution was cancelled".to_string(),
-                    ));
-                }
-            }
-        }
-    }
-}
-
-fn update_retry_delay(
-    initial_delay_millis: u64,
-    backoff_multiplier: u32,
-    retry_index: usize,
-) -> Duration {
-    let multiplier = u64::from(backoff_multiplier.max(1));
-    let mut delay_millis = initial_delay_millis;
-    for _ in 0..retry_index {
-        delay_millis = delay_millis.saturating_mul(multiplier);
-    }
-    Duration::from_millis(delay_millis)
-}
-
-fn is_retryable_update_error(error: &ScriptMetaKitError) -> bool {
-    matches!(
-        error,
-        ScriptMetaKitError::Url(_) | ScriptMetaKitError::Io { .. } | ScriptMetaKitError::Timeout(_)
-    )
-}
-
-fn apply_update_item_result(
-    result: &mut UpdateCheckResult,
-    item: &ScriptMetaItem,
-    item_id: String,
-    checked_at: crate::TimestampMillis,
-    resolved_result: ScriptMetaKitResult<ResolvedItemUpdate>,
-) -> UpdateStatus {
-    match resolved_result {
-        Ok(resolved) => {
-            let resolved_status = resolved.status;
-            if let Some(resolution) = resolved.resolution {
-                if resolved_status == UpdateStatus::Failed {
-                    let failure = crate::catalog::UpdateFailure::unresolved_distribution(
-                        item_id.clone(),
-                        item,
-                        &resolution,
-                    );
-                    result
-                        .errors_by_item_id
-                        .insert(item_id.clone(), failure.message.clone());
-                    result.failures_by_item_id.insert(item_id.clone(), failure);
-                }
-                result
-                    .resolutions_by_item_id
-                    .insert(item_id.clone(), resolution);
-            }
-            if let Some(error) = resolved.error {
-                let failure = crate::catalog::UpdateFailure::from_message(
-                    item_id.clone(),
-                    item,
-                    resolved.checked_at,
-                    "update_check_failed",
-                    error,
-                    None,
-                );
-                result
-                    .errors_by_item_id
-                    .insert(item_id.clone(), failure.message.clone());
-                result.failures_by_item_id.insert(item_id.clone(), failure);
-            }
-            result.statuses_by_item_id.insert(item_id, resolved_status);
-            resolved_status
-        }
-        Err(error) => {
-            let message = error.to_string();
-            let Some(meta_url) = item.meta_url.clone() else {
-                result
-                    .statuses_by_item_id
-                    .insert(item_id, UpdateStatus::NotCheckable);
-                return UpdateStatus::NotCheckable;
-            };
-            let failure = crate::catalog::UpdateFailure::from_error(
-                item_id.clone(),
-                item,
-                checked_at,
-                &error,
-            );
-            result.resolutions_by_item_id.insert(
-                item_id.clone(),
-                unresolved_distribution(meta_url, checked_at, failure.message.clone()),
-            );
-            result.errors_by_item_id.insert(item_id.clone(), message);
-            result.failures_by_item_id.insert(item_id.clone(), failure);
-            result
-                .statuses_by_item_id
-                .insert(item_id, UpdateStatus::Failed);
-            UpdateStatus::Failed
-        }
-    }
-}
-
-fn mark_unchecked_update_items_cancelled(
-    result: &mut UpdateCheckResult,
-    items: &[ScriptMetaItemRef],
-    checked_at: crate::TimestampMillis,
-) {
-    for item in items {
-        let item_id = item.item_id();
-        if result.statuses_by_item_id.contains_key(&item_id) {
-            continue;
-        }
-        let failure = UpdateFailure::from_message(
-            item_id.clone(),
-            item,
-            checked_at,
-            "operation_cancelled",
-            "update check was cancelled before this item was processed",
-            item.meta_url.clone(),
-        );
-        result
-            .errors_by_item_id
-            .insert(item_id.clone(), failure.message.clone());
-        result.failures_by_item_id.insert(item_id.clone(), failure);
-        result
-            .statuses_by_item_id
-            .insert(item_id, UpdateStatus::Cancelled);
     }
 }
 
@@ -4494,8 +2858,8 @@ mod tests {
 
     use super::{
         UpdateCheckCacheMode, apply_metadata_capabilities_to_file_list_snapshots,
-        decode_all_cache_data, file_list_content_equal, merged_root_purpose, root_scan_priority,
-        update_retry_delay, update_work_groups,
+        file_list_content_equal, merged_root_purpose, root_scan_priority, update_retry_delay,
+        update_work_groups,
     };
     use crate::{
         RootId,
@@ -4717,6 +3081,50 @@ mod tests {
     }
 
     #[test]
+    fn sharing_requires_a_known_identity_and_matching_distribution_inputs() {
+        let sample = script_item("test", Some("file:///update.txt"), Some("1"));
+        let make = |path: &str| {
+            let mut item = (*sample).clone();
+            item.file_path = path.into();
+            item.root_id = RootId::from(path);
+            item.identity_path = std::env::temp_dir().join("actual/item.jsx");
+            item
+        };
+        let direct = make("direct");
+        let alias = make("alias");
+        let mut copy = make("copy");
+        copy.identity_path = std::env::temp_dir().join("copy/item.jsx");
+        let mut newer = make("newer");
+        newer.version = Some("2".into());
+        let mut renamed = make("renamed");
+        renamed.script_id = "other".into();
+        let mut moved = make("moved");
+        moved.meta_url = Some(url::Url::parse("file:///other.txt").unwrap());
+        let mut unknown = make("unknown");
+        unknown.identity_path.clear();
+        let mut also_unknown = unknown.clone();
+        also_unknown.file_path = "also-unknown".into();
+        let items = [
+            direct,
+            alias,
+            copy,
+            newer,
+            renamed,
+            moved,
+            unknown,
+            also_unknown,
+        ]
+        .map(Arc::new);
+        let plan = update_work_groups(&items);
+        assert_eq!(plan.work_count, 7);
+        assert_eq!(
+            plan.aliases,
+            std::collections::HashMap::from([(0, vec![1])])
+        );
+        assert_eq!(plan.groups, vec![vec![0, 2, 3, 4, 6, 7], vec![5]]);
+    }
+
+    #[test]
     fn groups_update_work_by_meta_url_only_for_checkable_items() {
         let items = vec![
             script_item("one", Some("file:///tmp/shared.txt"), Some("1.0.0")),
@@ -4727,7 +3135,7 @@ mod tests {
         ];
 
         assert_eq!(
-            update_work_groups(&items),
+            update_work_groups(&items).groups,
             vec![vec![0, 1], vec![2], vec![3], vec![4]]
         );
     }
@@ -4800,6 +3208,7 @@ mod tests {
             scriptmeta_edit_state: ScriptMetaEditState::Editable,
             file_size: Some(42),
             content_modified_at: Some(1_000),
+            status_changed_at: None,
             identity: None,
             item: Some(Arc::clone(&item)),
         };
@@ -4827,18 +3236,6 @@ mod tests {
         );
         assert!(entry.has_scriptmeta);
         assert!(entry.can_edit_scriptmeta);
-    }
-
-    #[test]
-    fn decodes_all_cache_with_file_list_snapshots_only() {
-        let data = serde_json::json!({
-            "file_list_snapshots": {}
-        });
-
-        let cache = decode_all_cache_data(data).expect("decode all cache");
-
-        assert!(cache.catalog.is_none());
-        assert!(cache.file_list_snapshots.is_empty());
     }
 
     #[test]

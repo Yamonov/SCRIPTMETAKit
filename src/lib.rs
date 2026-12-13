@@ -51,10 +51,10 @@ pub use editkit::{
     read_script_metadata_draft_from_file, read_script_metadata_draft_from_text,
     read_script_metadata_edit_preview_from_file, render_distribution_metadata_block,
     render_script_metadata_block, render_script_metadata_for_style,
-    reset_scriptmeta_backups_with_current_as_initial, restore_scriptmeta_backup,
-    scriptmeta_backup_generations, validate_script_id_uniqueness, verify_edit_password_sha256,
-    write_script_metadata_to_file, write_script_metadata_to_file_if_unchanged,
-    write_script_metadata_to_text,
+    reset_scriptmeta_backups_with_current_as_initial, restore_initial_scriptmeta_backup,
+    restore_scriptmeta_backup, scriptmeta_backup_generations, validate_script_id_uniqueness,
+    verify_edit_password_sha256, write_script_metadata_to_file,
+    write_script_metadata_to_file_if_unchanged, write_script_metadata_to_text,
 };
 pub use engine::{EngineConfigurationChange, ScriptMetaKitEngine};
 pub use formats::{
@@ -113,6 +113,6 @@ mod tests {
     #[test]
     fn exposes_package_metadata() {
         assert_eq!(package_name(), "scriptmetakit");
-        assert_eq!(package_version(), "2.1.1");
+        assert_eq!(package_version(), "2.1.3");
     }
 }

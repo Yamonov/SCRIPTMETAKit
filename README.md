@@ -1,4 +1,4 @@
-# SCRIPTMETAKit 2.1.1
+# SCRIPTMETAKit 2.1.3
 
 SCRIPTMETAKit is a Rust library and Swift package for parsing, editing, scanning, caching, and watching SCRIPTMETA-enabled script files.
 
@@ -9,7 +9,12 @@ For script authors and AI assistants, start with the [metadata authoring guide](
 
 Registered macOS aliases, Windows Shell links (`.lnk`), and symbolic links can be inspected through the shared Rust, C FFI, and Swift path-resolution API. OS-specific resolution and native notifications are compiled only on their corresponding platforms.
 
-## 2.1.1 macOS and Windows package
+## macOS and Windows package
+
+Version 2.1.3 shares update checks for matching references to the same file.
+Applications can opt into grouped progress while retaining results for every
+original path. See the [Swift application API](docs/SwiftApplicationAPI.md)
+for progress reporting, backup identity and cache handling.
 
 Version 2.1.1 fixes Swift-to-C calling conventions on x86_64 by importing the native
 C module and types. See [Swift ABI regression validation](docs/Release2.1.1Validation.md).
@@ -24,9 +29,8 @@ The Swift package requires Swift 6.1 / Xcode 16.3 or later and targets macOS 13 
 later. Swift 5 and Swift 6 language modes are supported. The macOS binary contains
 arm64 and x86_64 slices. The Windows DLL uses the same C ABI and shared Rust core.
 
-Use `https://github.com/Yamonov/SCRIPTMETAKit.git` and version **2.1.1** in Xcode.
-An existing dependency rule starting at 1.3.3 and allowing updates up to the next
-major version excludes 2.0.0; change its minimum version to 2.1.1 when upgrading.
+Use https://github.com/Yamonov/SCRIPTMETAKit.git and version **2.1.3** in Xcode.
+Projects on 1.x need to update their dependency rule to allow 2.x.
 
 - Consumers supply priorities, such as `ja`, `en`, `fr`. The Kit never obtains OS/UI languages.
 - Normal results retain selected Name, Author and Description only, plus Tags and selection diagnostics.
@@ -69,10 +73,23 @@ package with its matching Universal artifact. Rebuild it with
 
 ## Package Version
 
-- Rust crate: `scriptmetakit` `2.1.1`
-- Rust FFI crate: `scriptmetakit_ffi` `2.1.1`
+- Rust crate: `scriptmetakit` `2.1.3`
+- Rust FFI crate: `scriptmetakit_ffi` `2.1.3`
 - Swift package product: `ScriptMetaKit`
 - C ABI generation: `1` (existing layouts/calls retained; additions are additive)
+
+## 2.1.3
+
+- Share update work within a check when the resolved absolute path, Script-ID,
+  version and Meta-URL match. Keep results and errors keyed by the original paths.
+- Keep per-path progress by default. Set `groupUpdateProgress` on the Swift
+  workspace configuration to report one progress sequence per lookup.
+- Preserve backup identity across gaps, verify backup data before restoring,
+  and detect conflicting saves across engines.
+- Scope cache and refresh results to the requested roots and keep outstanding
+  views pending. Stage partial scans so an incomplete scan keeps the previous snapshot.
+- Reduce copying between native scan results and Swift. Keep C ABI generation 1
+  and the existing public C function signatures.
 
 ## 2.1.1
 

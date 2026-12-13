@@ -616,6 +616,53 @@ fn scans_registered_roots_with_app_supplied_root_ids() {
         unsafe { smk_engine_set_visible_root(engine, utf8_slice(second_id), 1) },
         SmkStatus::Ok
     );
+    // Both progress entry points must honor the same selection and clear a
+    // stale output slot before returning a validation error.
+    for all in [true, false] {
+        let mut result = ptr::null_mut();
+        // SAFETY: The engine and ID slice stay live for both synchronous calls.
+        let scan = |mode, output: &mut *mut SmkScanResult| unsafe {
+            if all {
+                scriptmetakit_ffi::smk_engine_scan_registered_roots_with_progress(
+                    engine,
+                    mode,
+                    0,
+                    None,
+                    ptr::null_mut(),
+                    output,
+                )
+            } else {
+                scriptmetakit_ffi::smk_engine_scan_roots_with_progress(
+                    engine,
+                    selected_root_ids.as_ptr(),
+                    selected_root_ids.len(),
+                    mode,
+                    0,
+                    None,
+                    ptr::null_mut(),
+                    output,
+                )
+            }
+        };
+        assert_eq!(scan(2, &mut result), SmkStatus::Ok);
+        assert!(!result.is_null());
+        let mut rows = SmkScriptItemSlice {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        // SAFETY: result owns the rows until explicitly freed below.
+        assert_eq!(
+            unsafe { smk_scan_result_items(result, &mut rows) },
+            SmkStatus::Ok
+        );
+        assert_eq!(rows.len, if all { 2 } else { 1 });
+        let owned = result;
+        assert_eq!(scan(u32::MAX, &mut result), SmkStatus::InvalidArgument);
+        assert!(result.is_null());
+        // SAFETY: The successful scan's handle is still owned by this test.
+        unsafe { smk_scan_result_free(owned) };
+    }
+
     // SAFETY: `engine` is live; has_root_id=0 clears the visible root and ignores the empty slice.
     assert_eq!(
         unsafe { smk_engine_set_visible_root(engine, utf8_slice(""), 0) },

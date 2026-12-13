@@ -111,6 +111,10 @@ pub struct CandidateRecord {
     pub scriptmeta_edit_state: ScriptMetaEditState,
     pub file_size: Option<u64>,
     pub content_modified_at: Option<TimestampMillis>,
+    /// Unix status-change time (seconds, nanoseconds). Writers can restore mtime
+    /// after replacing metadata in place. Old cache entries lack this stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_changed_at: Option<(i64, i64)>,
     #[serde(default)]
     pub identity: Option<FileIdentity>,
     pub item: Option<ScriptMetaItemRef>,
@@ -586,15 +590,13 @@ fn collect_metadata_from_file_list_entries(
             }
         };
 
-        records.push(candidate_record_from_observation(
+        records.push(candidate_record(
             &entry.display_path,
             &entry.resolved_path,
             entry.path_kind,
             entry.resolution_status,
             entry.resolution_message.clone(),
-            Some(metadata.len()),
-            metadata.modified().ok().and_then(system_time_millis),
-            file_identity(&entry.resolved_path, &metadata),
+            &metadata,
             state,
         ));
     }
@@ -1108,36 +1110,22 @@ fn candidate_record(
     metadata: &fs::Metadata,
     state: &MetadataWalkState<'_>,
 ) -> CandidateRecord {
-    candidate_record_from_observation(
-        file_path,
-        identity_path,
-        path_kind,
-        resolution_status,
-        resolution_message,
-        Some(metadata.len()),
-        metadata.modified().ok().and_then(system_time_millis),
-        file_identity(identity_path, metadata),
-        state,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn candidate_record_from_observation(
-    file_path: &Path,
-    identity_path: &Path,
-    path_kind: PathKind,
-    resolution_status: PathResolutionStatus,
-    resolution_message: Option<String>,
-    file_size: Option<u64>,
-    content_modified_at: Option<TimestampMillis>,
-    identity: Option<FileIdentity>,
-    state: &MetadataWalkState<'_>,
-) -> CandidateRecord {
+    let file_size = Some(metadata.len());
+    let content_modified_at = metadata.modified().ok().and_then(system_time_millis);
+    let identity = file_identity(identity_path, metadata);
+    #[cfg(unix)]
+    let status_changed_at = {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let status_changed_at = None;
     if let Some(record) = state.reusable_records.get(identity_path).filter(|record| {
         state.allow_record_reuse
             && state.options.reuse_unchanged_records
             && record.file_size == file_size
             && record.content_modified_at == content_modified_at
+            && record.status_changed_at == status_changed_at
             && match (&record.identity, &identity) {
                 (Some(previous), Some(current)) => previous == current,
                 _ => true,
@@ -1168,6 +1156,7 @@ fn candidate_record_from_observation(
             scriptmeta_edit_state: reused_capability.scriptmeta_edit_state,
             file_size,
             content_modified_at,
+            status_changed_at,
             identity,
             item: record.item.as_ref().map(|item| {
                 if can_reuse_script_item_ref(
@@ -1195,7 +1184,7 @@ fn candidate_record_from_observation(
     let source_result = read_script_source(
         identity_path,
         state.parser_options.max_prefix_bytes,
-        file_size.unwrap_or_default(),
+        metadata.len(),
         compiled_osa_timeout_for_state(state),
         state.options.decompile_compiled_osa_during_scan,
     );
@@ -1277,6 +1266,7 @@ fn candidate_record_from_observation(
         scriptmeta_edit_state: capability.scriptmeta_edit_state,
         file_size,
         content_modified_at,
+        status_changed_at,
         identity,
         item,
     }
@@ -1309,6 +1299,7 @@ fn candidate_error_record(
         scriptmeta_edit_state: ScriptMetaEditState::Unknown,
         file_size: None,
         content_modified_at: None,
+        status_changed_at: None,
         identity: None,
         item: None,
     }

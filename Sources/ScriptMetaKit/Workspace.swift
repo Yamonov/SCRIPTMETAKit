@@ -34,10 +34,6 @@ public nonisolated struct ScriptMetaKitWatchSequence: AsyncSequence, Sendable {
 
     private let stream: AsyncThrowingStream<Element, Error>
 
-    init(stream: AsyncThrowingStream<Element, Error>) {
-        self.stream = stream
-    }
-
     init(updates: ScriptMetaKitWatchUpdateSequence) {
         var iterator = updates.makeAsyncIterator()
         let (stream, continuation) = AsyncThrowingStream<Element, Error>.makeStream(
@@ -144,114 +140,10 @@ public nonisolated struct ScriptMetaKitWatchUpdateSequence: AsyncSequence, Senda
     }
 }
 
-public nonisolated struct ScriptMetaKitPersistentCacheStore: Sendable {
-    public static let defaultMaximumCacheBytes = 64 * 1024 * 1024
-
-    public var directoryURL: URL
-    public var maximumCacheBytes: Int
-
-    public init(
-        directoryURL: URL,
-        maximumCacheBytes: Int = Self.defaultMaximumCacheBytes
-    ) {
-        self.directoryURL = directoryURL
-        self.maximumCacheBytes = maximumCacheBytes
-    }
-
-    public var validatedMaximumCacheBytes: UInt64? {
-        guard maximumCacheBytes > 0,
-              maximumCacheBytes <= Int(ScriptMetaKitEngine.maximumCacheFileBytes) else {
-            return nil
-        }
-        return UInt64(maximumCacheBytes)
-    }
-
-    public static func applicationSupport(
-        bundleIdentifier: String,
-        maximumCacheBytes: Int = Self.defaultMaximumCacheBytes,
-        fileManager: FileManager = .default
-    ) -> ScriptMetaKitPersistentCacheStore? {
-        guard let baseURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        return ScriptMetaKitPersistentCacheStore(
-            directoryURL: baseURL.appendingPathComponent(bundleIdentifier, isDirectory: true),
-            maximumCacheBytes: maximumCacheBytes
-        )
-    }
-
-    public func readableCacheFileURL(scope: ScriptMetaCacheScope) -> URL? {
-        let url = cacheFileURL(scope: scope)
-        if isReadableCacheFile(url) {
-            return url
-        }
-        if scope == .root {
-            let legacyURL = legacyRootCacheFileURL()
-            return isReadableCacheFile(legacyURL) ? legacyURL : nil
-        }
-        return nil
-    }
-
-    public func writableCacheFileURL(scope: ScriptMetaCacheScope) -> URL {
-        cacheFileURL(scope: scope)
-    }
-
-    public func enforceSizeLimit(scope: ScriptMetaCacheScope) {
-        guard let maximumCacheBytes = validatedMaximumCacheBytes else { return }
-        var urls = [cacheFileURL(scope: scope)]
-        if scope == .root {
-            urls.append(legacyRootCacheFileURL())
-        }
-        for url in urls {
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true,
-                  let fileSize = values.fileSize,
-                  UInt64(fileSize) > maximumCacheBytes else {
-                continue
-            }
-            try? FileManager.default.removeItem(at: url)
-        }
-    }
-
-    public func remove(scope: ScriptMetaCacheScope) {
-        try? FileManager.default.removeItem(at: cacheFileURL(scope: scope))
-        if scope == .root {
-            try? FileManager.default.removeItem(at: legacyRootCacheFileURL())
-        }
-    }
-
-    private func cacheFileURL(scope: ScriptMetaCacheScope) -> URL {
-        directoryURL.appendingPathComponent(fileName(scope: scope), isDirectory: false)
-    }
-
-    private func fileName(scope: ScriptMetaCacheScope) -> String {
-        switch scope {
-        case .catalog:
-            "ScriptMetaKitCatalogCache.cache"
-        case .fileList:
-            "ScriptMetaKitFileListCache.cache"
-        case .all:
-            "ScriptMetaKitCache.cache"
-        case .root:
-            "ScriptMetaKitFileListCache.cache"
-        }
-    }
-
-    private func legacyRootCacheFileURL() -> URL {
-        directoryURL.appendingPathComponent("ScriptMetaKitRootCache.cache", isDirectory: false)
-    }
-
-    private func isReadableCacheFile(_ url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              let fileSize = values.fileSize else {
-            return false
-        }
-        return fileSize <= maximumCacheBytes
-    }
-}
-
 public nonisolated struct ScriptMetaKitWorkspaceConfiguration: Sendable {
+    /// One progress sequence per resolved path, Script-ID, version and Meta-URL.
+    /// Results and operation summaries still cover every original input path.
+    public var groupUpdateProgress = false
     public var preferredLanguages: [String]
     public var cacheStore: ScriptMetaKitPersistentCacheStore?
     public var rootPreflightOptions: ScriptMetaRootPreflightOptions?
@@ -298,7 +190,7 @@ public actor ScriptMetaKitWorkspace {
         var rootRevisions: [String: ScriptMetaKitRevision]
     }
 
-    private let engine = ScriptMetaKitEngine()
+    private let engine: ScriptMetaKitEngine
     private let configuration: ScriptMetaKitWorkspaceConfiguration
     private var didConfigureEngine = false
     private var persistentCacheEnabled = false
@@ -324,6 +216,7 @@ public actor ScriptMetaKitWorkspace {
 
     public init(configuration: ScriptMetaKitWorkspaceConfiguration = ScriptMetaKitWorkspaceConfiguration()) {
         self.configuration = configuration
+        engine = ScriptMetaKitEngine(groupUpdateProgress: configuration.groupUpdateProgress)
     }
 
     deinit {
@@ -349,7 +242,7 @@ public actor ScriptMetaKitWorkspace {
         if configuration.cacheStore == nil { effective.cache.persistentCache = false }
         let change = try await engine.applyConfiguration(effective)
         if !effective.watcher.allowsWatching { invalidateActiveWatchSession() }
-        persistentCacheEnabled = effective.cache.enabled && effective.cache.persistentCache
+        persistentCacheEnabled = effective.cache.canUsePersistentStore
         if change.metadataInvalidated || change.persistenceChanged {
             resetPersistentCacheTracking(clearFileListProvenance: change.metadataInvalidated)
         }
@@ -384,7 +277,7 @@ public actor ScriptMetaKitWorkspace {
         defer { leaveExclusiveOperation() }
         try await configureEngineIfNeeded()
         let result = try await engine.refreshDirtyRoots(mode: mode)
-        markReconciledFileListRoots(in: result)
+        if mode != .metadataOnly { markReconciledFileListRoots(in: result) }
         if let cacheScope { await savePersistentCache(scope: cacheScope) }
         return result
     }
@@ -647,14 +540,10 @@ public actor ScriptMetaKitWorkspace {
         try Task.checkCancellation()
         try await configureEngineIfNeeded()
         guard !rootIDs.isEmpty else { return [:] }
-        let registeredResult = try await engine.cachedRoots(rootIDs: rootIDs, mode: .fileListOnly)
-        try validateRegisteredRootIDs(rootIDs, in: registeredResult)
-        if let cacheScope { try await loadPersistentCacheIfNeeded(scope: cacheScope, rootIDs: rootIDs) }
-        let result = cacheScope == nil
-            ? registeredResult
-            : try await engine.cachedRoots(rootIDs: rootIDs, mode: .fileListOnly)
+        let result = try await fileListResult(for: rootIDs, cacheScope: cacheScope)
+        let byRoot = Dictionary(uniqueKeysWithValues: result.fileListSnapshots.map { ($0.root.rootID, $0) })
         return Dictionary(uniqueKeysWithValues: result.roots.map { root in
-            let snapshot = result.fileListSnapshots.first { $0.root.rootID == root.rootID }
+            let snapshot = byRoot[root.rootID]
             return (root.rootID, makeFileListState(root: root, snapshot: snapshot))
         })
     }
@@ -671,12 +560,7 @@ public actor ScriptMetaKitWorkspace {
             try await engine.setVisibleRoot(nil)
             return nil
         }
-        let registeredResult = try await engine.cachedRoots(rootIDs: [rootID], mode: .fileListOnly)
-        try validateRegisteredRootIDs([rootID], in: registeredResult)
-        if let cacheScope { try await loadPersistentCacheIfNeeded(scope: cacheScope, rootIDs: [rootID]) }
-        let result = cacheScope == nil
-            ? registeredResult
-            : try await engine.cachedRoots(rootIDs: [rootID], mode: .fileListOnly)
+        let result = try await fileListResult(for: [rootID], cacheScope: cacheScope)
         guard let root = result.roots.first(where: { $0.rootID == rootID }) else {
             throw ScriptMetaKitWorkspaceError.unknownRootID(rootID)
         }
@@ -689,16 +573,19 @@ public actor ScriptMetaKitWorkspace {
         return state
     }
 
-    private func validateRegisteredRootIDs(
-        _ rootIDs: [String],
-        in result: ScriptMetaScanResult
-    ) throws {
-        let registeredRootIDs = Set(result.roots.map(\.rootID))
-        guard registeredRootIDs == Set(rootIDs) else {
-            throw ScriptMetaKitWorkspaceError.unknownRootID(
-                rootIDs.first { !registeredRootIDs.contains($0) } ?? ""
-            )
+    // Registration changes and these reads share the workspace's exclusive
+    // operation. Validate the lightweight IDs before any cache I/O, then
+    // materialize the potentially large native file tree just once.
+    private func fileListResult(
+        for rootIDs: [String], cacheScope: ScriptMetaCacheScope?
+    ) async throws -> ScriptMetaScanResult {
+        for id in rootIDs where !registeredRootIDsByGroup.values.contains(where: { $0.contains(id) }) {
+            throw ScriptMetaKitWorkspaceError.unknownRootID(id)
         }
+        if let cacheScope {
+            try await loadPersistentCacheIfNeeded(scope: cacheScope, rootIDs: rootIDs)
+        }
+        return try await engine.cachedRoots(rootIDs: rootIDs, mode: .fileListOnly)
     }
 
     func makeFileListState(root: RootSnapshot, snapshot: FileListSnapshot?) -> ScriptMetaKitFileListState {
@@ -1221,7 +1108,7 @@ public actor ScriptMetaKitWorkspace {
             settings.cache.persistentCache = false
             try await engine.applyConfiguration(settings)
         }
-        persistentCacheEnabled = settings.cache.enabled && settings.cache.persistentCache
+        persistentCacheEnabled = settings.cache.canUsePersistentStore
         didConfigureEngine = true
     }
 
@@ -1325,7 +1212,12 @@ public actor ScriptMetaKitWorkspace {
                 message: String(describing: error),
                 path: url.path
             )
-            cacheStore.remove(scope: scope)
+            // Configuration, access and watcher failures do not prove that the
+            // file is damaged. Discard only a positively invalid payload.
+            if case ScriptMetaKitError.operationFailed(let status, _) = error,
+               status == smkStatusCacheInvalid {
+                cacheStore.remove(scope: scope)
+            }
             persistentCacheLoadStates[cacheStateKey] = nil
         }
     }
